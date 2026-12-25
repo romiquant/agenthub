@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.auth import get_principal
 from app.config import get_settings
+from app.dependencies import get_memory_service
 from app.main import app
 
 
@@ -17,8 +18,12 @@ def make_token(claims):
 
 
 def test_auth_rejects_missing_token():
-    response = TestClient(app).get("/api/v1/memories")
-    assert response.status_code == 401
+    app.dependency_overrides[get_memory_service] = lambda: None
+    try:
+        response = TestClient(app).get("/api/v1/memories")
+        assert response.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_principal_uses_signed_claims():
