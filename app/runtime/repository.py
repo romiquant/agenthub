@@ -290,7 +290,7 @@ class PostgresTaskRepository:
             row = connection.execute(
                 """
                 UPDATE agent_tasks
-                SET lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                SET lease_expires_at = clock_timestamp() + (%s * INTERVAL '1 second'),
                     updated_at = NOW()
                 WHERE id = %s
                   AND state = 'RUNNING'
