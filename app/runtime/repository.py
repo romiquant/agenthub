@@ -294,6 +294,7 @@ class PostgresTaskRepository:
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        PostgresTaskRepository._validate_lease_args(worker_id, 5)
         if fencing_token < 1:
             raise ValueError("fencing_token must be positive")
         if target_state not in {
@@ -473,6 +474,7 @@ class InMemoryTaskRepository:
             return dict(row) if row else None
 
     def claim_next(self, worker_id: str, lease_seconds: int) -> dict[str, Any] | None:
+        PostgresTaskRepository._validate_lease_args(worker_id, lease_seconds)
         from datetime import timedelta
 
         with self._lock:
