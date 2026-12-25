@@ -4,6 +4,7 @@ from typing import Any, Protocol
 
 from app.auth import Principal
 from app.memory.provider import MemoryProvider
+from app.memory.policy import MemoryWritePolicy
 
 
 class MemoryNotFound(Exception):
@@ -19,9 +20,15 @@ class FactLock(Protocol):
 
 
 class MemoryService:
-    def __init__(self, provider: MemoryProvider, fact_lock: FactLock | None = None):
+    def __init__(
+        self,
+        provider: MemoryProvider,
+        fact_lock: FactLock | None = None,
+        write_policy: MemoryWritePolicy | None = None,
+    ):
         self._provider = provider
         self._fact_lock = fact_lock
+        self._write_policy = write_policy or MemoryWritePolicy()
 
     @staticmethod
     def _scope(principal: Principal) -> str:
@@ -38,13 +45,45 @@ class MemoryService:
             raise MemoryNotFound
         return record
 
+    def _assert_write_allowed(
+        self,
+        *,
+        text: str,
+        write_intent: str,
+        user_confirmed: bool,
+        memory_type: str,
+    ) -> None:
+        self._write_policy.assert_allowed(
+            text=text,
+            write_intent=write_intent,
+            user_confirmed=user_confirmed,
+            memory_type=memory_type,
+        )
+
     def add(
         self,
         principal: Principal,
         messages: list[dict[str, str]],
         source: dict[str, Any] | None = None,
+        *,
+        write_intent: str = "runtime_recommendation",
+        user_confirmed: bool = False,
+        memory_type: str = "semantic",
     ) -> dict[str, Any]:
-        metadata = {"agenthub_source": source} if source else None
+        content = "\n".join(message.get("content", "") for message in messages)
+        self._assert_write_allowed(
+            text=content,
+            write_intent=write_intent,
+            user_confirmed=user_confirmed,
+            memory_type=memory_type,
+        )
+        metadata = {
+            "agenthub_memory_type": memory_type,
+            "agenthub_write_intent": write_intent,
+            "agenthub_user_confirmed": user_confirmed,
+        }
+        if source:
+            metadata["agenthub_source"] = source
         return self._provider.add(messages, scope=self._scope(principal), metadata=metadata)
 
     @staticmethod
@@ -81,6 +120,13 @@ class MemoryService:
     def update(self, principal: Principal, memory_id: str, text: str) -> dict[str, Any]:
         scope = self._scope(principal)
         current = self._require_owned(self._provider.get(memory_id), scope)
+        memory_type = self._record_metadata(current).get("agenthub_memory_type", "semantic")
+        self._assert_write_allowed(
+            text=text,
+            write_intent="explicit_user_request",
+            user_confirmed=True,
+            memory_type=memory_type,
+        )
         with self._fact_write_lock(scope, current):
             # Re-read after acquiring the lock to avoid acting on stale ownership/state.
             current = self._require_owned(self._provider.get(memory_id), scope)
@@ -127,12 +173,22 @@ class MemoryService:
         fact_key: str,
         text: str,
         source: dict[str, Any],
+        *,
+        write_intent: str = "runtime_recommendation",
+        user_confirmed: bool = False,
+        memory_type: str = "semantic",
     ) -> dict[str, Any]:
         """Create or update one caller-keyed fact, serialized across concurrent requests.
 
         This is deterministic upsert by a caller-provided key. It does not infer
         entities or resolve arbitrary natural-language conflicts.
         """
+        self._assert_write_allowed(
+            text=text,
+            write_intent=write_intent,
+            user_confirmed=user_confirmed,
+            memory_type=memory_type,
+        )
         if self._fact_lock is None:
             raise RuntimeError("Fact upsert requires a configured distributed lock")
 
@@ -157,8 +213,14 @@ class MemoryService:
                 existing = records[0]
                 memory_id = existing["id"]
                 metadata = self._record_metadata(existing)
+                existing_type = metadata.get("agenthub_memory_type", memory_type)
+                if existing_type != memory_type:
+                    raise MemoryConflict(f"Fact key '{fact_key}' cannot change memory type")
                 updated_metadata = {
                     "agenthub_fact_key": fact_key,
+                    "agenthub_memory_type": memory_type,
+                    "agenthub_write_intent": write_intent,
+                    "agenthub_user_confirmed": user_confirmed,
                     "agenthub_sources": self._merge_fact_sources(metadata, source),
                 }
                 self._provider.update(memory_id, text=text, metadata=updated_metadata)
@@ -172,6 +234,9 @@ class MemoryService:
                 scope=scope,
                 metadata={
                     "agenthub_fact_key": fact_key,
+                    "agenthub_memory_type": memory_type,
+                    "agenthub_write_intent": write_intent,
+                    "agenthub_user_confirmed": user_confirmed,
                     "agenthub_sources": [source],
                 },
                 infer=False,
