@@ -266,7 +266,7 @@ def test_fact_upsert_api_returns_409_for_duplicate_fact_keys():
         response = client.put(
             "/api/v1/memories/facts/profile.language",
             headers={"Authorization": f"Bearer {token_for()}"},
-            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}},
+            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}, "write_intent": "explicit_user_request"},
         )
         assert response.status_code == 409
     finally:
@@ -283,7 +283,7 @@ def test_fact_upsert_api_returns_503_when_lock_is_unavailable():
         response = client.put(
             "/api/v1/memories/facts/profile.language",
             headers={"Authorization": f"Bearer {token_for()}"},
-            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}},
+            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}, "write_intent": "explicit_user_request"},
         )
         assert response.status_code == 503
     finally:
