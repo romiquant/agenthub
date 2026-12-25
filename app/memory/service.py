@@ -1,5 +1,6 @@
 import hashlib
-from typing import Any
+from contextlib import AbstractContextManager
+from typing import Any, Protocol
 
 from app.auth import Principal
 from app.memory.provider import MemoryProvider
@@ -9,9 +10,18 @@ class MemoryNotFound(Exception):
     """Raised when a memory is absent or not owned by the current principal."""
 
 
+class MemoryConflict(Exception):
+    """Raised when a supposedly unique fact key already maps to multiple memories."""
+
+
+class FactLock(Protocol):
+    def hold(self, scope: str, fact_key: str) -> AbstractContextManager[None]: ...
+
+
 class MemoryService:
-    def __init__(self, provider: MemoryProvider):
+    def __init__(self, provider: MemoryProvider, fact_lock: FactLock | None = None):
         self._provider = provider
+        self._fact_lock = fact_lock
 
     @staticmethod
     def _scope(principal: Principal) -> str:
@@ -71,6 +81,96 @@ class MemoryService:
         scope = self._scope(principal)
         self._require_owned(self._provider.get(memory_id), scope)
         return self._provider.delete(memory_id)
+
+    @staticmethod
+    def _record_metadata(record: dict[str, Any]) -> dict[str, Any]:
+        metadata = record.get("metadata")
+        return metadata if isinstance(metadata, dict) else {}
+
+    @staticmethod
+    def _merge_fact_sources(
+        existing_metadata: dict[str, Any],
+        source: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        sources: list[dict[str, Any]] = []
+        existing_sources = existing_metadata.get("agenthub_sources")
+        if isinstance(existing_sources, list):
+            sources.extend(item for item in existing_sources if isinstance(item, dict))
+
+        # Preserve the original single-source field written by the initial API.
+        legacy_source = existing_metadata.get("agenthub_source")
+        if isinstance(legacy_source, dict):
+            sources.append(legacy_source)
+
+        if source not in sources:
+            sources.append(source)
+        return sources
+
+    def upsert_fact(
+        self,
+        principal: Principal,
+        fact_key: str,
+        text: str,
+        source: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create or update one caller-keyed fact, serialized across concurrent requests.
+
+        This is deterministic upsert by a caller-provided key. It does not infer
+        entities or resolve arbitrary natural-language conflicts.
+        """
+        if self._fact_lock is None:
+            raise RuntimeError("Fact upsert requires a configured distributed lock")
+
+        scope = self._scope(principal)
+        with self._fact_lock.hold(scope, fact_key):
+            found = self._provider.get_all(
+                scope=scope,
+                top_k=2,
+                filters={"agenthub_fact_key": fact_key},
+            )
+            self._require_scoped_results(found, scope)
+            records = [
+                record
+                for record in found["results"]
+                if self._record_metadata(record).get("agenthub_fact_key") == fact_key
+            ]
+
+            if len(records) > 1:
+                raise MemoryConflict(f"Fact key '{fact_key}' maps to multiple memories")
+
+            if records:
+                existing = records[0]
+                memory_id = existing["id"]
+                metadata = self._record_metadata(existing)
+                updated_metadata = {
+                    "agenthub_fact_key": fact_key,
+                    "agenthub_sources": self._merge_fact_sources(metadata, source),
+                }
+                self._provider.update(memory_id, text=text, metadata=updated_metadata)
+                updated = self._require_owned(self._provider.get(memory_id), scope)
+                if self._record_metadata(updated).get("agenthub_fact_key") != fact_key:
+                    raise RuntimeError("Updated memory lost its fact key metadata")
+                return {"action": "updated", "memory": updated}
+
+            created = self._provider.add(
+                [{"role": "user", "content": text}],
+                scope=scope,
+                metadata={
+                    "agenthub_fact_key": fact_key,
+                    "agenthub_sources": [source],
+                },
+                infer=False,
+            )
+            results = created.get("results") if isinstance(created, dict) else None
+            if not isinstance(results, list) or len(results) != 1:
+                raise RuntimeError("Mem0 did not create exactly one fact memory")
+            memory_id = results[0].get("id")
+            if not isinstance(memory_id, str) or not memory_id:
+                raise RuntimeError("Mem0 fact creation returned no memory ID")
+            memory = self._require_owned(self._provider.get(memory_id), scope)
+            if self._record_metadata(memory).get("agenthub_fact_key") != fact_key:
+                raise RuntimeError("Created memory lost its fact key metadata")
+            return {"action": "created", "memory": memory}
 
     def close(self) -> None:
         close = getattr(self._provider, "close", None)
