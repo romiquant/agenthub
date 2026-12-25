@@ -1,3 +1,4 @@
+import hashlib
 from typing import Any
 
 from app.auth import Principal
@@ -5,7 +6,7 @@ from app.memory.provider import MemoryProvider
 
 
 class MemoryNotFound(Exception):
-    pass
+    """Raised when a memory is absent or not owned by the current principal."""
 
 
 class MemoryService:
@@ -14,26 +15,38 @@ class MemoryService:
 
     @staticmethod
     def _scope(principal: Principal) -> str:
-        # Namespacing prevents two tenants with the same user ID sharing Mem0 records.
-        return f"tenant:{principal.tenant_id}:user:{principal.user_id}"
+        """Build a stable, opaque Mem0 user_id from the authenticated tenant/user pair."""
+        tenant = principal.tenant_id.encode("utf-8")
+        user = principal.user_id.encode("utf-8")
+        payload = len(tenant).to_bytes(4, "big") + tenant + len(user).to_bytes(4, "big") + user
+        return "ah_" + hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _require_owned(record: dict[str, Any] | None, scope: str) -> dict[str, Any]:
+        if not isinstance(record, dict) or record.get("user_id") != scope:
+            # Hide the distinction between a missing ID and another tenant's record.
+            raise MemoryNotFound
+        return record
 
     def add(self, principal: Principal, messages: list[dict[str, str]]) -> dict[str, Any]:
         return self._provider.add(messages, scope=self._scope(principal))
 
     def search(self, principal: Principal, query: str, limit: int) -> dict[str, Any]:
-        return self._provider.search(query, scope=self._scope(principal), limit=limit)
+        return self._provider.search(query, scope=self._scope(principal), top_k=limit)
 
-    def get_all(self, principal: Principal) -> dict[str, Any]:
-        return self._provider.get_all(scope=self._scope(principal))
+    def get_all(self, principal: Principal, limit: int) -> dict[str, Any]:
+        return self._provider.get_all(scope=self._scope(principal), top_k=limit)
 
-    def update(self, principal: Principal, memory_id: str, data: str) -> dict[str, Any]:
-        try:
-            return self._provider.update(memory_id, data, scope=self._scope(principal))
-        except KeyError:
-            raise MemoryNotFound(memory_id) from None
+    def get(self, principal: Principal, memory_id: str) -> dict[str, Any]:
+        scope = self._scope(principal)
+        return self._require_owned(self._provider.get(memory_id), scope)
+
+    def update(self, principal: Principal, memory_id: str, text: str) -> dict[str, Any]:
+        scope = self._scope(principal)
+        self._require_owned(self._provider.get(memory_id), scope)
+        return self._provider.update(memory_id, text=text)
 
     def delete(self, principal: Principal, memory_id: str) -> dict[str, Any]:
-        try:
-            return self._provider.delete(memory_id, scope=self._scope(principal))
-        except KeyError:
-            raise MemoryNotFound(memory_id) from None
+        scope = self._scope(principal)
+        self._require_owned(self._provider.get(memory_id), scope)
+        return self._provider.delete(memory_id)
