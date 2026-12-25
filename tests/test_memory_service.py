@@ -284,3 +284,21 @@ def test_fact_upsert_requires_a_distributed_lock():
             "Go",
             {"type": "manual", "id": "manual-1"},
         )
+
+
+
+def test_explicit_update_and_delete_of_fact_record_share_fact_lock():
+    provider = FakeProvider()
+    lock = FakeFactLock()
+    service = MemoryService(provider, fact_lock=lock)
+    owner = principal()
+    source = {"type": "manual", "id": "manual-source"}
+
+    created = service.upsert_fact(owner, "profile.language", "Uses Go", source)
+    memory_id = created["memory"]["id"]
+    service.update(owner, memory_id, "Uses Python")
+    service.delete(owner, memory_id)
+
+    expected = (MemoryService._scope(owner), "profile.language")
+    assert lock.acquired == [expected, expected, expected]
+    assert memory_id not in provider.rows
