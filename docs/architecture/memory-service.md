@@ -73,6 +73,26 @@ Memory 不能被当作任务执行状态数据库，Checkpoint 也不应作为�
 
 事实 Upsert 另使用 PostgreSQL transaction-scoped advisory lock。锁连接持有 `(scope, fact_key)` 锁，Mem0 通过自身连接池完成 Vector Store 写入；因此它提供同一 fact key 的跨请求写入串行化，但不是把 SQLite History 与 pgvector 写入合并为一个数据库事务。
 
+### 2.4 Memory Write Policy
+
+MemoryService applies deterministic write gates before invoking Mem0. The LLM extraction prompt is advisory only and is not the policy enforcement layer.
+
+Every conversation-extraction and fact-upsert request declares:
+- `write_intent`: `explicit_user_request`, `runtime_recommendation`, or `task_local`;
+- `user_confirmed`: whether a real user action authorized persistence;
+- `memory_type`: `semantic`, `episodic`, or `procedural`.
+
+Rules:
+1. Reject `task_local`; current task state belongs in the Runtime checkpoint.
+2. Reject credential-like content before any Mem0 call (defense-in-depth pattern screening, not comprehensive DLP).
+3. For `runtime_recommendation`, require `user_confirmed=true`; otherwise return HTTP 202 `confirmation_required` without persisting.
+4. `explicit_user_request` can proceed only when the trusted Runtime derived this intent from a direct user instruction such as "remember this".
+5. Record memory type and write intent in AgentHub metadata.
+
+The current JWT identifies the user/tenant but does not independently prove a confirmation action. Therefore write endpoints are an internal Runtime contract: production deployments must restrict them to the trusted Runtime service or add a dedicated service identity/approval token. The Runtime must never forward an LLM-generated confirmation boolean as proof of user consent.
+
+See [Memory Write Policy](memory-write-policy.md) for request examples, responsibility boundaries, and limitations.
+
 ## 3. 总体架构
 
 ```text
@@ -254,7 +274,7 @@ Mem0 OSS 使用 SQLite 保存记忆变化历史。配置 `history_db_path` 指�
 }
 ```
 
-服务端从 JWT 推导 scope，再调用 Mem0 Add。请求不接收 `user_id` 或 `tenant_id` 作为路由参数。可选 source 被校验后放入 Mem0 metadata 的 `agenthub_source` 字段，随记忆保存在向量记录 payload 中。
+服务端从 JWT 推导 scope，再调用 Mem0 Add。请求不接收 `user_id` 或 `tenant_id` 作为路由参数。还需提供 `write_intent`（默认 `runtime_recommendation`）、`user_confirmed`（默认 `false`）和 `memory_type`（默认 `semantic`）。推荐型候选在用户确认前返回 HTTP 202，不会写入 Mem0；task_local 会被拒绝；凭证特征检查在调用 Mem0 前执行。只有可信 Runtime 可以声明 explicit_user_request 或 user_confirmed。可选 source 被校验后放入 Mem0 metadata 的 `agenthub_source` 字段，随记忆保存在向量记录 payload 中。
 
 source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来源系统里的原始记录。可省略 source。Mem0 对本次请求抽取出的记忆会携带这份来源 metadata；若抽取流程判定内容重复而没有创建新记录，则不会生成新的 memory/source 关联。
 
@@ -311,6 +331,9 @@ source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来
 ```json
 {
   "text": "后端服务主要使用 Python。",
+  "write_intent": "explicit_user_request",
+  "user_confirmed": false,
+  "memory_type": "semantic",
   "source": {
     "type": "conversation",
     "id": "conversation-123",
@@ -325,7 +348,7 @@ source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来
 - `project.agenthub.database`
 - `service.kafka.consumer_group`
 
-Scope 仍由 JWT 中 tenant/user 派生。有效的唯一键是 `(tenant_id, user_id, fact_key)`，而不是全局 fact_key。
+Scope 仍由 JWT 中 tenant/user 派生。有效的唯一键是 `(tenant_id, user_id, fact_key)`，而不是全局 fact_key。请求同样携带 `write_intent`、`user_confirmed` 和 `memory_type`，并在获取锁和访问 Mem0 之前执行写入策略校验。
 
 执行流程：
 
@@ -358,7 +381,21 @@ Scope 仍由 JWT 中 tenant/user 派生。有效的唯一键是 `(tenant_id, use
 
 首次写入返回 `action=created`，后续同 key 更新返回 `action=updated`。如果查询发现两条或更多活动记录都带有相同 fact_key，返回 409，不随意选择其中一条。
 
-### 8.8 健康检查
+### 8.8 写入策略响应
+
+当 `write_intent=runtime_recommendation` 且 `user_confirmed=false` 时，Add/Fact Upsert 返回 HTTP 202：
+
+```json
+{
+  "status": "confirmation_required",
+  "reason": "runtime_recommendation_requires_user_confirmation",
+  "memory_type": "semantic"
+}
+```
+
+该结果不创建 pending memory 记录，也不调用 Mem0。Runtime 应向用户询问确认；确认后重新提交并设置 `user_confirmed=true`。task_local 和凭证类内容返回 422，不调用 Mem0。
+
+### 8.9 健康检查
 
 - `GET /health/live`：进程存活检查，不依赖外部服务。
 - `GET /health/ready`：检查 Mem0 实例可初始化、PostgreSQL 可访问且 pgvector extension 已安装。
