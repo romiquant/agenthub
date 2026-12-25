@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.config import Settings
+from app.memory.policy import contains_credential_like_content
 from app.runtime.repository import LeaseLost
 
 
@@ -45,6 +46,54 @@ def fingerprint_request(payload: dict[str, Any]) -> str:
     except (TypeError, ValueError) as exc:
         raise ValueError("tool request must be valid JSON") from exc
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_persisted_payload(
+    label: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    if payload is None:
+        return
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    try:
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be valid JSON") from exc
+    if len(encoded) > 1_048_576:
+        raise ValueError(f"{label} must not exceed 1 MiB")
+
+    credential_fields = {
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "password",
+        "passwd",
+        "client_secret",
+        "private_key",
+        "authorization",
+        "secret",
+    }
+
+    def inspect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized_key = str(key).lower().replace("-", "_")
+                if normalized_key in credential_fields:
+                    raise ValueError(f"{label} must not contain credential fields")
+                inspect(child)
+        elif isinstance(value, list):
+            for child in value:
+                inspect(child)
+        elif isinstance(value, str) and contains_credential_like_content(value):
+            raise ValueError(f"{label} contains credential-like content")
+
+    inspect(payload)
 
 
 class ToolExecutionLedger:
@@ -277,15 +326,8 @@ class ToolExecutionLedger:
             raise ValueError("tool_call_id must contain 1 to 256 characters")
         if outcome not in _OUTCOMES:
             raise ValueError("outcome must be SUCCEEDED, FAILED, or UNKNOWN")
-        if result is not None and not isinstance(result, dict):
-            raise ValueError("result must be a JSON object")
-        if error is not None and not isinstance(error, dict):
-            raise ValueError("error must be a JSON object")
-        try:
-            json.dumps(result, allow_nan=False)
-            json.dumps(error, allow_nan=False)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("tool result/error must be valid JSON") from exc
+        _validate_persisted_payload("result", result)
+        _validate_persisted_payload("error", error)
 
         with self._connection() as connection:
             with connection.transaction():
