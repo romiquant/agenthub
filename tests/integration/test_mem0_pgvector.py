@@ -60,6 +60,14 @@ def test_mem0_pgvector_add_search_get_update_delete():
         created_ids.clear()
         with pytest.raises(MemoryNotFound):
             service.get(principal, memory_id)
+        assert not any(
+            item.get("id") == memory_id
+            for item in service.search(principal, "Which editor do I prefer?", 5).get("results", [])
+        )
+        assert not any(
+            item.get("id") == memory_id
+            for item in service.get_all(principal, 20).get("results", [])
+        )
     finally:
         try:
             for memory_id in created_ids:
