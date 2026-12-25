@@ -88,6 +88,8 @@ def test_memory_crud_api_and_tenant_isolation():
             headers=headers,
             json={
                 "messages": [{"role": "user", "content": "I use Python"}],
+                "write_intent": "explicit_user_request",
+                "memory_type": "semantic",
                 "source": {
                     "type": "conversation",
                     "id": "conversation-123",
@@ -114,6 +116,8 @@ def test_memory_crud_api_and_tenant_isolation():
         fetched = client.get(f"/api/v1/memories/{memory_id}", headers=headers)
         assert fetched.status_code == 200
         assert fetched.json()["memory"] == "I use Python"
+        assert fetched.json()["metadata"]["agenthub_memory_type"] == "semantic"
+        assert fetched.json()["metadata"]["agenthub_write_intent"] == "explicit_user_request"
         assert fetched.json()["metadata"]["agenthub_source"] == {
             "type": "conversation",
             "id": "conversation-123",
@@ -194,7 +198,7 @@ def test_fact_upsert_api_creates_then_updates_same_fact():
         create = client.put(
             "/api/v1/memories/facts/profile.backend_language",
             headers=headers,
-            json={"text": "Uses Go", "source": source_one},
+            json={"text": "Uses Go", "source": source_one, "write_intent": "explicit_user_request"},
         )
         assert create.status_code == 200
         created = create.json()
@@ -204,7 +208,7 @@ def test_fact_upsert_api_creates_then_updates_same_fact():
         update = client.put(
             "/api/v1/memories/facts/profile.backend_language",
             headers=headers,
-            json={"text": "Uses Python", "source": source_two},
+            json={"text": "Uses Python", "source": source_two, "write_intent": "explicit_user_request"},
         )
         assert update.status_code == 200
         updated = update.json()
@@ -228,7 +232,7 @@ def test_fact_upsert_api_validates_fact_key_and_source():
         invalid_key = client.put(
             "/api/v1/memories/facts/Invalid*Key",
             headers=headers,
-            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}},
+            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}, "write_intent": "explicit_user_request"},
         )
         assert invalid_key.status_code == 422
 
