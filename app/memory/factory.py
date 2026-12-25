@@ -6,13 +6,15 @@ from app.memory.provider import Mem0Provider
 
 def create_memory_provider(settings: Settings) -> Mem0Provider:
     if not settings.openai_api_key:
-        raise RuntimeError("OPENAI_API_KEY is required to initialize the default Mem0 LLM/embedder")
+        raise RuntimeError("OPENAI_API_KEY is required to initialize the Mem0 LLM and embedder")
 
     config = {
-        "version": "v1.1",
         "llm": {
             "provider": "openai",
-            "config": {"api_key": settings.openai_api_key, "model": "gpt-4o-mini"},
+            "config": {
+                "api_key": settings.openai_api_key,
+                "model": settings.mem0_llm_model,
+            },
         },
         "embedder": {
             "provider": "openai",
@@ -34,5 +36,6 @@ def create_memory_provider(settings: Settings) -> Mem0Provider:
                 "embedding_model_dims": settings.embedding_dims,
             },
         },
+        "history_db_path": settings.mem0_history_db_path,
     }
     return Mem0Provider(Memory.from_config(config))
