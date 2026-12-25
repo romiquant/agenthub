@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+import json
 from contextlib import contextmanager
 from typing import Any, Protocol
 from uuid import UUID
@@ -53,6 +54,20 @@ class WorkerRepository(Protocol):
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
+
+    def save_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        checkpoint_type: str,
+        schema_version: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]: ...
+
+    def get_latest_checkpoint(
+        self, task_id: UUID, worker_id: str, fencing_token: int
+    ) -> dict[str, Any] | None: ...
 
 
 class PostgresTaskRepository:
@@ -289,6 +304,148 @@ class PostgresTaskRepository:
             raise LeaseLost
         return self._serialize(row)
 
+    @staticmethod
+    def _validate_checkpoint(
+        checkpoint_type: str,
+        schema_version: int,
+        payload: dict[str, Any],
+    ) -> None:
+        if not checkpoint_type or len(checkpoint_type) > 64:
+            raise ValueError("checkpoint_type must contain 1 to 64 characters")
+        if schema_version < 1:
+            raise ValueError("schema_version must be positive")
+        if not isinstance(payload, dict):
+            raise ValueError("checkpoint payload must be a JSON object")
+        try:
+            encoded = json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("checkpoint payload must be valid JSON") from exc
+        if len(encoded) > 1_048_576:
+            raise ValueError("checkpoint payload must not exceed 1 MiB")
+
+    @staticmethod
+    def _require_live_lease(
+        current: dict[str, Any] | None,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any]:
+        if (
+            current is None
+            or current.get("state") != TaskStatus.RUNNING.value
+            or current.get("lease_owner") != worker_id
+            or current.get("fencing_token") != fencing_token
+            or not current.get("lease_is_valid")
+        ):
+            raise LeaseLost
+        return current
+
+    def save_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        checkpoint_type: str,
+        schema_version: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        PostgresTaskRepository._validate_worker_id(worker_id)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        self._validate_checkpoint(checkpoint_type, schema_version, payload)
+
+        with self._connection() as connection:
+            with connection.transaction():
+                current = connection.execute(
+                    """
+                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
+                    FROM agent_tasks
+                    WHERE id = %s
+                    FOR UPDATE
+                    """,
+                    (task_id,),
+                ).fetchone()
+                current = self._require_live_lease(current, worker_id, fencing_token)
+
+                next_sequence = connection.execute(
+                    """
+                    SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence
+                    FROM agent_task_checkpoints
+                    WHERE task_id = %s AND attempt = %s
+                    """,
+                    (task_id, current["attempt"]),
+                ).fetchone()["next_sequence"]
+
+                row = connection.execute(
+                    """
+                    INSERT INTO agent_task_checkpoints (
+                        task_id, tenant_id, user_id, attempt, sequence,
+                        worker_id, fencing_token, checkpoint_type,
+                        schema_version, payload
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        task_id,
+                        current["tenant_id"],
+                        current["user_id"],
+                        current["attempt"],
+                        next_sequence,
+                        worker_id,
+                        fencing_token,
+                        checkpoint_type,
+                        schema_version,
+                        Jsonb(payload),
+                    ),
+                ).fetchone()
+        return self._serialize_checkpoint(row)
+
+    def get_latest_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any] | None:
+        PostgresTaskRepository._validate_worker_id(worker_id)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+
+        with self._connection() as connection:
+            with connection.transaction():
+                current = connection.execute(
+                    """
+                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
+                    FROM agent_tasks
+                    WHERE id = %s
+                    FOR SHARE
+                    """,
+                    (task_id,),
+                ).fetchone()
+                self._require_live_lease(current, worker_id, fencing_token)
+                row = connection.execute(
+                    """
+                    SELECT *
+                    FROM agent_task_checkpoints
+                    WHERE task_id = %s
+                    ORDER BY attempt DESC, sequence DESC
+                    LIMIT 1
+                    """,
+                    (task_id,),
+                ).fetchone()
+        return self._serialize_checkpoint(row) if row else None
+
+    @staticmethod
+    def _serialize_checkpoint(row: dict[str, Any]) -> dict[str, Any]:
+        result = dict(row)
+        if result.get("created_at") is not None:
+            result["created_at"] = result["created_at"].isoformat()
+        return result
+
     def finish_task(
         self,
         task_id: UUID,
@@ -430,6 +587,8 @@ class InMemoryTaskRepository:
         self._timezone = timezone
         self._rows: dict[tuple[str, str, UUID], dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
+        self.checkpoints: dict[UUID, list[dict[str, Any]]] = {}
+        self._next_checkpoint_id = 1
 
     def create_task(
         self,
@@ -602,6 +761,67 @@ class InMemoryTaskRepository:
                 }
             )
             return dict(row)
+
+    def save_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        checkpoint_type: str,
+        schema_version: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        PostgresTaskRepository._validate_worker_id(worker_id)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        PostgresTaskRepository._validate_checkpoint(checkpoint_type, schema_version, payload)
+
+        with self._lock:
+            key = next((key for key in self._rows if key[2] == task_id), None)
+            row = self._rows.get(key) if key else None
+            self._validate_memory_lease(row, worker_id, fencing_token)
+            current_attempt = row["attempt"]
+            existing = self.checkpoints.get(task_id, [])
+            sequence = max(
+                (item["sequence"] for item in existing if item["attempt"] == current_attempt),
+                default=0,
+            ) + 1
+            checkpoint = {
+                "id": self._next_checkpoint_id,
+                "task_id": str(task_id),
+                "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"],
+                "attempt": current_attempt,
+                "sequence": sequence,
+                "worker_id": worker_id,
+                "fencing_token": fencing_token,
+                "checkpoint_type": checkpoint_type,
+                "schema_version": schema_version,
+                "payload": payload,
+                "created_at": self._datetime.now(self._timezone.utc).isoformat(),
+            }
+            self._next_checkpoint_id += 1
+            self.checkpoints.setdefault(task_id, []).append(checkpoint)
+            return dict(checkpoint)
+
+    def get_latest_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any] | None:
+        PostgresTaskRepository._validate_worker_id(worker_id)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        with self._lock:
+            key = next((key for key in self._rows if key[2] == task_id), None)
+            row = self._rows.get(key) if key else None
+            self._validate_memory_lease(row, worker_id, fencing_token)
+            checkpoints = self.checkpoints.get(task_id, [])
+            if not checkpoints:
+                return None
+            latest = max(checkpoints, key=lambda item: (item["attempt"], item["sequence"]))
+            return dict(latest)
 
     def cancel_task(self, principal: Principal, task_id: UUID) -> dict[str, Any]:
         with self._lock:
