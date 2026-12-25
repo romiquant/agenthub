@@ -84,3 +84,37 @@ class WorkerService:
             fencing_token,
             TaskStatus.CANCELLED,
         )
+
+
+    def save_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        payload: dict[str, Any],
+        *,
+        checkpoint_type: str = "runtime_state",
+        schema_version: int = 1,
+    ) -> dict[str, Any]:
+        self._validate_worker_id(worker_id)
+        return self._repository.save_checkpoint(
+            task_id,
+            worker_id,
+            fencing_token,
+            checkpoint_type,
+            schema_version,
+            payload,
+        )
+
+    def get_latest_checkpoint(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any] | None:
+        self._validate_worker_id(worker_id)
+        return self._repository.get_latest_checkpoint(
+            task_id,
+            worker_id,
+            fencing_token,
+        )
