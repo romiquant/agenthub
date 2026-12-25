@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from app.auth import Principal
 from app.config import Settings
+from app.memory.policy import contains_credential_like_content
 from app.runtime.state import TaskStateMachine, TaskStatus
 
 
@@ -327,6 +328,33 @@ class PostgresTaskRepository:
             raise ValueError("checkpoint payload must be valid JSON") from exc
         if len(encoded) > 1_048_576:
             raise ValueError("checkpoint payload must not exceed 1 MiB")
+
+        credential_fields = {
+            "api_key",
+            "access_token",
+            "refresh_token",
+            "password",
+            "passwd",
+            "client_secret",
+            "private_key",
+            "authorization",
+            "secret",
+        }
+
+        def inspect(value: Any) -> None:
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    normalized_key = str(key).lower().replace("-", "_")
+                    if normalized_key in credential_fields:
+                        raise ValueError("checkpoint payload must not contain credential fields")
+                    inspect(child)
+            elif isinstance(value, list):
+                for child in value:
+                    inspect(child)
+            elif isinstance(value, str) and contains_credential_like_content(value):
+                raise ValueError("checkpoint payload contains credential-like content")
+
+        inspect(payload)
 
     @staticmethod
     def _require_live_lease(
