@@ -2,7 +2,6 @@ import base64
 import binascii
 import re
 from pathlib import PurePosixPath
-from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -107,7 +106,7 @@ class GitHubConnector:
 
     @staticmethod
     def _raise_http_error(response: httpx.Response) -> None:
-        if response.status_code >= 400:
+        if not response.is_success:
             # Do not persist raw GitHub response text; it can contain private metadata.
             raise ConnectorExecutionError(
                 f"GITHUB_HTTP_{response.status_code}",
