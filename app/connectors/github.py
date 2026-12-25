@@ -19,7 +19,7 @@ from app.connectors.registry import ConnectorRegistry
 
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
-_MAX_FILE_BYTES = 1_048_576
+_MAX_FILE_BYTES = 900_000
 _MAX_API_RESPONSE_BYTES = 2_097_152
 
 
