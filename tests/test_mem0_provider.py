@@ -39,11 +39,19 @@ def test_mem0_adapter_uses_oss_signatures():
     messages = [{"role": "user", "content": "hello"}]
 
     source_metadata = {"agenthub_source": {"type": "conversation", "id": "conv-1"}}
-    provider.add(messages, scope="scope", metadata=source_metadata)
+    provider.add(messages, scope="scope", metadata=source_metadata, infer=False)
     provider.search("query", scope="scope", top_k=5)
-    provider.get_all(scope="scope", top_k=12)
+    provider.get_all(
+        scope="scope",
+        top_k=12,
+        filters={"agenthub_fact_key": "profile.language", "user_id": "attacker"},
+    )
     provider.get("memory-1")
-    provider.update("memory-1", text="changed")
+    provider.update(
+        "memory-1",
+        text="changed",
+        metadata={"agenthub_fact_key": "profile.language"},
+    )
     provider.delete("memory-1")
     provider.close()
     provider.close()  # close is idempotent
@@ -51,7 +59,7 @@ def test_mem0_adapter_uses_oss_signatures():
     assert raw.calls[0] == (
         "add",
         messages,
-        {"user_id": "scope", "metadata": source_metadata},
+        {"user_id": "scope", "metadata": source_metadata, "infer": False},
     )
     assert raw.calls[1] == (
         "search",
@@ -60,9 +68,19 @@ def test_mem0_adapter_uses_oss_signatures():
     )
     assert raw.calls[2] == (
         "get_all",
-        {"filters": {"user_id": "scope"}, "top_k": 12},
+        {
+            "filters": {"agenthub_fact_key": "profile.language", "user_id": "scope"},
+            "top_k": 12,
+        },
     )
     assert raw.calls[3] == ("get", "memory-1")
-    assert raw.calls[4] == ("update", {"memory_id": "memory-1", "text": "changed"})
+    assert raw.calls[4] == (
+        "update",
+        {
+            "memory_id": "memory-1",
+            "text": "changed",
+            "metadata": {"agenthub_fact_key": "profile.language"},
+        },
+    )
     assert raw.calls[5] == ("delete", "memory-1")
     assert raw.calls[6] == ("close",)
