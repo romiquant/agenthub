@@ -35,7 +35,7 @@ A Tool definition includes:
 ### Tool Router
 The router:
 1. Resolves only registered tool names (no dynamic import).
-2. Checks that the active Skill/runtime capability allow-list includes the tool name and separately grants the Tool permission class (READ/WRITE/ADMIN).
+2. Checks that the active Skill/runtime capability allow-list includes the tool name and separately grants the Tool permission class (READ/WRITE/ADMIN). Both checks are enforced before ledger access.
 3. Validates input with the tool's Pydantic model.
 4. Calls WorkerExecutionContext.begin_tool_call before dispatch.
 5. Dispatches only when the ledger returns EXECUTE.
@@ -55,7 +55,7 @@ Authorization is a conjunction of:
 
 Task input and LLM output are untrusted. They cannot add allowed tools, repository names, OAuth scopes, or credentials.
 
-The first GitHub Connector is read-only and requires a server-configured repository allow-list. A token may be configured for authenticated API access, but is not returned to the model or written to the ledger.
+The first GitHub Connector is read-only and requires a server-configured repository allow-list. A deployment-level token may be configured for authenticated API access, but is not returned to the model or written to the ledger. This first version is a single-workspace trust boundary: the allow-list and token are shared by the deployment, not independently authorized per tenant/user. Do not expose private repositories to multiple tenants until a Credential Vault/installation integration supplies per-tenant credentials and repository grants.
 
 ## 4. Initial GitHub Connector
 
@@ -70,7 +70,7 @@ Constraints:
 - Fixed GitHub API host; no user-provided base URL.
 - Repository must be in `GITHUB_ALLOWED_REPOSITORIES`.
 - Reject absolute paths, parent traversal, and malformed repository identifiers.
-- File response size capped at 1 MiB.
+- GitHub API response size capped at 2 MiB; decoded file content capped at 900,000 bytes to leave JSON metadata headroom in the 1 MiB Tool Ledger result limit.
 - API timeout is bounded.
 - No arbitrary raw HTTP tool is exposed.
 - No write endpoints, workflow dispatch, Actions secrets, or repository administration operations are exposed.
@@ -144,3 +144,8 @@ Not implemented:
 - A real Code Analysis Skill handler or production Worker process wiring.
 
 Tests use HTTPX MockTransport. They validate request construction and policy paths without making live GitHub API requests.
+
+
+## 10. Multi-tenant credential boundary
+
+The initial GitHub implementation uses a deployment-level optional `GITHUB_TOKEN` and deployment-level `GITHUB_ALLOWED_REPOSITORIES`. This is suitable only for a single trusted workspace or a controlled development deployment. It is not a tenant-aware GitHub installation model. Before exposing private-repository access to multiple tenants, add an authenticated Credential Vault/installation lookup keyed by tenant and user, repository-level grants, and audit linkage. The current HTTP client must never be selected by a model-provided token or base URL.
