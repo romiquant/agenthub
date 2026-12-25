@@ -2,7 +2,6 @@ from uuid import UUID
 from typing import Any
 
 from app.runtime.repository import (
-    CancellationRequested,
     WorkerRepository,
 )
 from app.runtime.state import TaskStatus
