@@ -11,6 +11,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./migrations/001_enable_vector.sql:/docker-entrypoint-initdb.d/001_enable_vector.sql:ro
       - ./migrations/002_agent_runtime.sql:/docker-entrypoint-initdb.d/002_agent_runtime.sql:ro
+      - ./migrations/003_worker_lease.sql:/docker-entrypoint-initdb.d/003_worker_lease.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
       interval: 5s
