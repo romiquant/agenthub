@@ -10,14 +10,15 @@ class FakeProvider:
         self.calls = []
         self.next_id = 1
 
-    def add(self, messages, *, scope):
-        self.calls.append(("add", scope))
+    def add(self, messages, *, scope, metadata=None):
+        self.calls.append(("add", scope, metadata))
         memory_id = f"memory-{self.next_id}"
         self.next_id += 1
         self.rows[memory_id] = {
             "id": memory_id,
             "user_id": scope,
             "memory": messages[-1]["content"],
+            "metadata": metadata or {},
         }
         return {"results": [{"id": memory_id, "event": "ADD"}]}
 
@@ -78,7 +79,7 @@ def test_add_search_and_list_always_use_derived_scope():
     service.get_all(owner, 9)
 
     expected_scope = MemoryService._scope(owner)
-    assert provider.calls[0] == ("add", expected_scope)
+    assert provider.calls[0] == ("add", expected_scope, None)
     assert provider.calls[1] == ("search", expected_scope, 7)
     assert provider.calls[2] == ("get_all", expected_scope, 9)
 
