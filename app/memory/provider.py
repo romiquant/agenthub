@@ -10,15 +10,28 @@ class MemoryProvider(Protocol):
         *,
         scope: str,
         metadata: dict[str, Any] | None = None,
+        infer: bool = True,
     ) -> dict[str, Any]: ...
 
     def search(self, query: str, *, scope: str, top_k: int) -> dict[str, Any]: ...
 
-    def get_all(self, *, scope: str, top_k: int) -> dict[str, Any]: ...
+    def get_all(
+        self,
+        *,
+        scope: str,
+        top_k: int,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
     def get(self, memory_id: str) -> dict[str, Any] | None: ...
 
-    def update(self, memory_id: str, *, text: str) -> dict[str, Any]: ...
+    def update(
+        self,
+        memory_id: str,
+        *,
+        text: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
     def delete(self, memory_id: str) -> dict[str, Any]: ...
 
@@ -37,20 +50,41 @@ class Mem0Provider:
         *,
         scope: str,
         metadata: dict[str, Any] | None = None,
+        infer: bool = True,
     ) -> dict[str, Any]:
-        return self._memory.add(messages, user_id=scope, metadata=metadata)
+        return self._memory.add(
+            messages,
+            user_id=scope,
+            metadata=metadata,
+            infer=infer,
+        )
 
     def search(self, query: str, *, scope: str, top_k: int) -> dict[str, Any]:
         return self._memory.search(query, filters={"user_id": scope}, top_k=top_k)
 
-    def get_all(self, *, scope: str, top_k: int) -> dict[str, Any]:
-        return self._memory.get_all(filters={"user_id": scope}, top_k=top_k)
+    def get_all(
+        self,
+        *,
+        scope: str,
+        top_k: int,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        # The authenticated user scope always overrides any caller-supplied value.
+        effective_filters = dict(filters or {})
+        effective_filters["user_id"] = scope
+        return self._memory.get_all(filters=effective_filters, top_k=top_k)
 
     def get(self, memory_id: str) -> dict[str, Any] | None:
         return self._memory.get(memory_id)
 
-    def update(self, memory_id: str, *, text: str) -> dict[str, Any]:
-        return self._memory.update(memory_id=memory_id, text=text)
+    def update(
+        self,
+        memory_id: str,
+        *,
+        text: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._memory.update(memory_id=memory_id, text=text, metadata=metadata)
 
     def delete(self, memory_id: str) -> dict[str, Any]:
         return self._memory.delete(memory_id)
