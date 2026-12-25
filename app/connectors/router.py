@@ -7,6 +7,7 @@ from app.connectors.base import (
     ConnectorExecutionError,
     ToolInputInvalid,
     ToolNotFound,
+    ToolPermission,
     ToolPermissionDenied,
     ToolReconciliationRequired,
     ToolOutcome,
@@ -27,6 +28,7 @@ class ToolRouter:
         tool_call_id: str,
         idempotency_key: str,
         allowed_tools: set[str] | frozenset[str],
+        allowed_permissions: set[ToolPermission] | frozenset[ToolPermission],
         worker_context: WorkerExecutionContext,
     ) -> dict[str, Any]:
         if tool_name not in allowed_tools:
@@ -35,6 +37,8 @@ class ToolRouter:
         registered = self._registry.get_tool(tool_name)
         if registered is None:
             raise ToolNotFound(tool_name)
+        if registered.definition.permission not in allowed_permissions:
+            raise ToolPermissionDenied("Tool permission class is not granted to the active Skill")
 
         try:
             validated = registered.definition.arguments_model.model_validate(arguments)
