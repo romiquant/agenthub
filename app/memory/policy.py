@@ -66,6 +66,10 @@ _CREDENTIAL_PATTERNS = (
 )
 
 
+def contains_credential_like_content(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _CREDENTIAL_PATTERNS)
+
+
 class MemoryWritePolicy:
     """Deterministic gate before any candidate is sent to the long-term memory engine."""
 
@@ -83,7 +87,7 @@ class MemoryWritePolicy:
         except ValueError:
             return WritePolicyDecision(PolicyAction.REJECT, "invalid_write_policy_fields")
 
-        if any(pattern.search(text) for pattern in _CREDENTIAL_PATTERNS):
+        if contains_credential_like_content(text):
             return WritePolicyDecision(PolicyAction.REJECT, "credential_like_content_not_allowed")
 
         if intent is WriteIntent.TASK_LOCAL:
