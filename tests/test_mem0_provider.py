@@ -38,7 +38,8 @@ def test_mem0_adapter_uses_oss_signatures():
     provider = Mem0Provider(raw)
     messages = [{"role": "user", "content": "hello"}]
 
-    provider.add(messages, scope="scope")
+    source_metadata = {"agenthub_source": {"type": "conversation", "id": "conv-1"}}
+    provider.add(messages, scope="scope", metadata=source_metadata)
     provider.search("query", scope="scope", top_k=5)
     provider.get_all(scope="scope", top_k=12)
     provider.get("memory-1")
@@ -46,7 +47,11 @@ def test_mem0_adapter_uses_oss_signatures():
     provider.delete("memory-1")
     provider.close()
 
-    assert raw.calls[0] == ("add", messages, {"user_id": "scope"})
+    assert raw.calls[0] == (
+        "add",
+        messages,
+        {"user_id": "scope", "metadata": source_metadata},
+    )
     assert raw.calls[1] == (
         "search",
         "query",
