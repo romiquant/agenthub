@@ -167,29 +167,33 @@ Database details and stack traces are never returned to clients.
 
 ## 8. Follow-up sequence
 
-1. Worker claim loop using FOR UPDATE SKIP LOCKED.
-2. Lease ownership and expiry; heartbeat; fencing token checked on every Worker write.
-3. Checkpoint persistence and LangGraph checkpointer integration.
-4. Recovery of expired RUNNING tasks from the latest checkpoint.
+1. Tool Execution Ledger with stable tool_call_id/idempotency keys and explicit UNKNOWN outcome handling.
+2. Long-running Worker process/poll loop.
+3. Checkpoint-aware recovery of expired RUNNING tasks only after external side effects are reconciled or made idempotent.
+4. LangGraph checkpointer adapter and Skill execution.
 5. Outbox/Kafka only when asynchronous dispatch is introduced and database-to-queue consistency must be guaranteed.
 
 
 ## 9. Migration deployment
 
-Migration `002_agent_runtime.sql` is mounted into PostgreSQL's `docker-entrypoint-initdb.d` for a fresh Compose volume. PostgreSQL executes that directory only during first database initialization. For an existing persistent volume, apply it explicitly:
+Migration `002_agent_runtime.sql`, `003_worker_lease.sql`, and `004_task_checkpoints.sql` are mounted into PostgreSQL's `docker-entrypoint-initdb.d` for a fresh Compose volume. PostgreSQL executes that directory only during first database initialization. For an existing persistent volume, apply each migration in order:
 
 ```bash
 docker compose exec -T postgres psql -U agenthub -d agenthub \
   < migrations/002_agent_runtime.sql
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/003_worker_lease.sql
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/004_task_checkpoints.sql
 ```
 
 The script uses `CREATE TABLE/INDEX IF NOT EXISTS`, so it can be re-applied safely for this initial schema. A versioned migration runner is a later improvement; this project does not currently maintain a migration ledger.
 
 ## 10. Current implementation boundary
 
-The current implementation persists a task as PENDING, provides tenant/user-scoped reads, and supports cancellation. It does not start a Worker or execute a Skill. Consequently a submitted task remains PENDING until the Worker milestone is implemented. RUNNING cancellation only writes a cooperative cancellation marker; no Worker currently consumes it.
+The current implementation persists a task as PENDING, provides tenant/user-scoped reads, and supports cancellation. The internal WorkerService can claim a pending task, heartbeat its lease, perform fenced terminal updates, and write/read durable checkpoints. There is not yet a long-running Worker loop or Skill executor, so tasks remain PENDING until a Worker explicitly claims them.
 
-The repository uses PostgreSQL row locking for cancel serialization and writes the state change plus task event in one transaction. Worker claim, execution state transitions, lease/fencing ownership and durable checkpoints are not yet implemented.
+Checkpoint rows are append-only and keyed by task/attempt/sequence. Checkpoint write and read require a live lease and matching fencing token. This does not yet authorize automatic replay after lease expiry: external tool side effects can have unknown outcomes and require a Tool Execution Ledger or downstream idempotency before replay.
 
 
 ## 11. Worker lease implementation
@@ -209,3 +213,16 @@ docker compose exec -T postgres psql -U agenthub -d agenthub \
 ```
 
 Expired RUNNING tasks are not yet automatically reassigned. Lease expiry causes heartbeat/completion to fail closed, but a checkpoint-aware reclaimer is required before safely restarting work. A fencing token protects AgentHub's task record; it does not make an arbitrary Connector side effect exactly-once. External writes still need idempotency keys or downstream fencing support.
+
+
+## 12. Checkpoints
+
+The `agent_task_checkpoints` table stores append-only snapshots separately from `agent_tasks`. Task state answers the lifecycle question; checkpoints capture the execution cursor/state to resume a task.
+
+The internal Worker interface exposes:
+- `save_checkpoint(task_id, worker_id, fencing_token, payload, checkpoint_type, schema_version)`
+- `get_latest_checkpoint(task_id, worker_id, fencing_token)`
+
+Both operations require a currently valid RUNNING lease and exact fencing token. Checkpoint payloads must be JSON objects, no larger than 1 MiB, and pass defense-in-depth credential field/pattern screening. Sequence numbers increase within each task attempt. Checkpoints do not change task.version or append lifecycle events.
+
+See [Task Checkpoint Design](task-checkpoints.md) for payload structure, SQL model, read/write protocol, LangGraph adapter boundary, and the reason checkpoint persistence is not by itself exactly-once recovery.
