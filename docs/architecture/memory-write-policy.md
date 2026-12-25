@@ -24,8 +24,9 @@ The extraction prompt is a quality hint, not an authorization or security bounda
 - Mem0 OSS performs candidate extraction when infer=true.
 - AgentHub configures custom_instructions to bias extraction toward durable facts and away from transient task state.
 - AgentHub owns identity scope, API authorization, deterministic fact keys, and explicit updates.
-- Agent Runtime must decide whether a task result is eligible for long-term memory before calling this service.
+- Agent Runtime proposes the write intent and memory type; Memory Service applies deterministic policy gates before calling Mem0.
 - Temporary execution state belongs in Runtime task state/checkpoints, not in long-term Memory.
+- A recommendation produced by an LLM is not user consent. The Runtime must set user confirmation only after an explicit user request or a real confirmation action.
 
 The current prompt cannot guarantee that the model will obey every exclusion. Credentials and sensitive data must be filtered before the provider call in a future deterministic policy layer; do not treat prompt instructions as DLP.
 
@@ -47,15 +48,17 @@ The prompt is configurable with MEM0_CUSTOM_INSTRUCTIONS. An empty environment v
 
 ### 4.1 Conversation extraction
 
-POST /api/v1/memories calls Mem0 add with infer=true.
+POST /api/v1/memories passes through Memory Policy before Mem0 add with infer=true.
 
-Use this path only when the caller has already decided that the conversation contains potentially reusable long-term information. Mem0 may extract zero, one, or multiple candidate memories. The default prompt guides extraction but does not enforce a strict schema or guarantee durable-only results.
+The request carries `write_intent` (`explicit_user_request`, `runtime_recommendation`, or `task_local`), `user_confirmed`, and `memory_type` (`semantic`, `episodic`, or `procedural`). The default is `runtime_recommendation` and `user_confirmed=false`, so it returns HTTP 202 with `confirmation_required` and does not write to Mem0. A recommendation can proceed only after the trusted Runtime records a real user confirmation. `task_local` is rejected and belongs in a task checkpoint. Credential-like content is rejected before calling Mem0. Explicit user requests may proceed without a second confirmation, provided the trusted Runtime derived that intent from the user's own instruction.
+
+After the deterministic gate allows the request, Mem0 may extract zero, one, or multiple candidate memories. The default prompt guides extraction but does not enforce a strict schema or guarantee durable-only results.
 
 ### 4.2 Deterministic fact upsert
 
-PUT /api/v1/memories/facts/{fact_key} calls Mem0 add with infer=false for creation and explicit update for an existing fact.
+PUT /api/v1/memories/facts/{fact_key} passes through the same deterministic write policy, then calls Mem0 add with infer=false for creation and explicit update for an existing fact.
 
-This path bypasses LLM extraction. It is appropriate when the caller already knows the fact category and stable key, such as profile.backend_language or project.agenthub.database.
+It carries the same write intent, confirmation, and memory type fields. It is appropriate when the caller already knows the fact category and stable key, such as `profile.backend_language` or `project.agenthub.database`. The policy validates content and approval intent, while the endpoint bypasses LLM extraction.
 
 It does not infer keys, classify arbitrary prose, or resolve semantic conflicts by itself.
 
@@ -75,15 +78,21 @@ The Runtime may use an LLM to classify a candidate as semantic, episodic, proced
 
 ## 6. Limitations
 
-- The current API does not yet expose a separate memory_intent or user-consent field.
+- The policy fields are a trusted Runtime-to-Memory-Service contract. The Runtime must not copy an LLM-produced `user_confirmed` boolean directly into the request; it must derive it from the actual user message or a confirmation action. The current end-user JWT does not independently prove this action, so production deployment must restrict write endpoints to the trusted Runtime service or add a dedicated service identity/approval token.
+- Credential screening is defense-in-depth based on known patterns, not complete DLP; it cannot guarantee that every secret format is detected.
 - The default extraction prompt is advisory; it cannot guarantee that transient or sensitive content is never extracted.
 - The current add endpoint stores caller-provided source metadata on extracted memories, but does not maintain a normalized many-to-many source ledger.
 - The default Mem0 extraction flow is not a reliable fact-supersession mechanism. Use a known memory ID for explicit updates or a stable fact_key for deterministic upsert.
-- A future policy layer should add explicit opt-out, sensitivity screening, retention class, provenance records, and evaluation fixtures.
+- A future policy layer should add explicit opt-out, stronger secret detection/DLP, retention class, provenance records, pending-approval persistence, and evaluation fixtures.
 
 ## 7. Validation
 
 Unit tests verify that:
+- Task-local content is rejected before provider access.
+- Runtime recommendations require user confirmation.
+- Explicit user remember requests can proceed through the trusted Runtime contract.
+- Credential-like content is rejected before provider access.
+- The memory type and write intent are recorded in metadata.
 - The default extraction policy is passed to Mem0 OSS configuration.
 - A custom MEM0_CUSTOM_INSTRUCTIONS value overrides the default.
 - An empty value falls back to the default.
