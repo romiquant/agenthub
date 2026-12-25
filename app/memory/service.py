@@ -1,5 +1,5 @@
 import hashlib
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Protocol
 
 from app.auth import Principal
@@ -70,17 +70,30 @@ class MemoryService:
         scope = self._scope(principal)
         return self._require_owned(self._provider.get(memory_id), scope)
 
+    def _fact_write_lock(self, scope: str, record: dict[str, Any]):
+        fact_key = self._record_metadata(record).get("agenthub_fact_key")
+        if not fact_key:
+            return nullcontext()
+        if self._fact_lock is None:
+            raise RuntimeError("Mutating a fact-key memory requires a configured distributed lock")
+        return self._fact_lock.hold(scope, fact_key)
+
     def update(self, principal: Principal, memory_id: str, text: str) -> dict[str, Any]:
         scope = self._scope(principal)
-        self._require_owned(self._provider.get(memory_id), scope)
-        self._provider.update(memory_id, text=text)
-        # Mem0 OSS returns an acknowledgement, not the updated record.
-        return self._require_owned(self._provider.get(memory_id), scope)
+        current = self._require_owned(self._provider.get(memory_id), scope)
+        with self._fact_write_lock(scope, current):
+            # Re-read after acquiring the lock to avoid acting on stale ownership/state.
+            current = self._require_owned(self._provider.get(memory_id), scope)
+            self._provider.update(memory_id, text=text)
+            # Mem0 OSS returns an acknowledgement, not the updated record.
+            return self._require_owned(self._provider.get(memory_id), scope)
 
     def delete(self, principal: Principal, memory_id: str) -> dict[str, Any]:
         scope = self._scope(principal)
-        self._require_owned(self._provider.get(memory_id), scope)
-        return self._provider.delete(memory_id)
+        current = self._require_owned(self._provider.get(memory_id), scope)
+        with self._fact_write_lock(scope, current):
+            current = self._require_owned(self._provider.get(memory_id), scope)
+            return self._provider.delete(memory_id)
 
     @staticmethod
     def _record_metadata(record: dict[str, Any]) -> dict[str, Any]:
