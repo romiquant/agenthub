@@ -1,5 +1,6 @@
 import logging
 from contextlib import asynccontextmanager
+from uuid import UUID
 
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
@@ -7,10 +8,13 @@ from fastapi.responses import JSONResponse
 
 from app.auth import Principal, get_principal
 from app.config import get_settings
-from app.dependencies import get_memory_service
+from app.dependencies import get_memory_service, get_task_service
 from app.memory.lock import FactLockUnavailable
 from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
 from app.memory.policy import MemoryConfirmationRequired, MemoryWriteRejected
+from app.runtime.repository import TaskNotFound
+from app.runtime.schemas import TaskCreateRequest
+from app.runtime.service import TaskService
 from app.schemas import (
     MemoryAddRequest,
     MemoryFactUpsertRequest,
@@ -35,6 +39,7 @@ async def lifespan(app: FastAPI):
             logger.exception("failed to close Mem0 resources")
         finally:
             get_memory_service.cache_clear()
+            get_task_service.cache_clear()
             logger.info("stopping AgentHub Memory Service")
 
 
@@ -57,6 +62,49 @@ async def request_logging(request: Request, call_next):
 @app.get("/health/live", tags=["health"])
 def liveness():
     return {"status": "ok"}
+
+@app.post(f"{settings.api_prefix}/tasks", status_code=status.HTTP_202_ACCEPTED, tags=["tasks"])
+def submit_task(
+    body: TaskCreateRequest,
+    principal: Principal = Depends(get_principal),
+    service: TaskService = Depends(get_task_service),
+):
+    try:
+        return service.submit(principal, body.task_type, body.input)
+    except psycopg.Error:
+        logger.exception("task submission failed")
+        raise HTTPException(status_code=503, detail="Task persistence is unavailable") from None
+
+
+@app.get(f"{settings.api_prefix}/tasks/{{task_id}}", tags=["tasks"])
+def get_task(
+    task_id: UUID,
+    principal: Principal = Depends(get_principal),
+    service: TaskService = Depends(get_task_service),
+):
+    try:
+        return service.get(principal, task_id)
+    except TaskNotFound:
+        raise HTTPException(status_code=404, detail="Task not found") from None
+    except psycopg.Error:
+        logger.exception("task read failed")
+        raise HTTPException(status_code=503, detail="Task persistence is unavailable") from None
+
+
+@app.post(f"{settings.api_prefix}/tasks/{{task_id}}/cancel", tags=["tasks"])
+def cancel_task(
+    task_id: UUID,
+    principal: Principal = Depends(get_principal),
+    service: TaskService = Depends(get_task_service),
+):
+    try:
+        return service.cancel(principal, task_id)
+    except TaskNotFound:
+        raise HTTPException(status_code=404, detail="Task not found") from None
+    except psycopg.Error:
+        logger.exception("task cancellation failed")
+        raise HTTPException(status_code=503, detail="Task persistence is unavailable") from None
+
 
 
 @app.get("/health/ready", tags=["health"])
