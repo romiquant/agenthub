@@ -1,12 +1,14 @@
 import os
 import uuid
 from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from app.auth import Principal
 from app.config import get_settings
 from app.memory.factory import create_memory_provider
+from app.memory.lock import PostgresFactLock
 from app.memory.service import MemoryNotFound, MemoryService
 
 
@@ -21,7 +23,7 @@ pytestmark = [
 
 def test_mem0_pgvector_add_search_get_update_delete():
     settings = get_settings()
-    service = MemoryService(create_memory_provider(settings))
+    service = MemoryService(create_memory_provider(settings), fact_lock=PostgresFactLock(settings))
     principal = Principal(tenant_id="integration", user_id=f"pytest-{uuid.uuid4().hex}")
     source = {
         "type": "task",
@@ -75,3 +77,39 @@ def test_mem0_pgvector_add_search_get_update_delete():
                     service.delete(principal, memory_id)
         finally:
             service.close()
+
+
+
+def test_concurrent_fact_upserts_create_only_one_memory():
+    settings = get_settings()
+    service = MemoryService(create_memory_provider(settings), fact_lock=PostgresFactLock(settings))
+    principal = Principal(tenant_id="integration", user_id=f"concurrent-{uuid.uuid4().hex}")
+    fact_key = "profile.backend_language"
+    source_a = {"type": "conversation", "id": f"conversation-{uuid.uuid4().hex}"}
+    source_b = {"type": "task", "id": f"task-{uuid.uuid4().hex}"}
+
+    def write(text, source):
+        return service.upsert_fact(principal, fact_key, text, source)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(
+                pool.map(
+                    lambda args: write(*args),
+                    [("Uses Go", source_a), ("Uses Python", source_b)],
+                )
+            )
+
+        memory_ids = {result["memory"]["id"] for result in results}
+        assert len(memory_ids) == 1
+
+        rows = service.get_all(principal, 100)["results"]
+        matching = [
+            row
+            for row in rows
+            if row.get("metadata", {}).get("agenthub_fact_key") == fact_key
+        ]
+        assert len(matching) == 1
+        assert set(matching[0]["metadata"]["agenthub_sources"]) == {source_a, source_b}
+    finally:
+        service.close()
