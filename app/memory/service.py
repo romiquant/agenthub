@@ -213,9 +213,6 @@ class MemoryService:
                 existing = records[0]
                 memory_id = existing["id"]
                 metadata = self._record_metadata(existing)
-                existing_type = metadata.get("agenthub_memory_type", memory_type)
-                if existing_type != memory_type:
-                    raise MemoryConflict(f"Fact key '{fact_key}' cannot change memory type")
                 updated_metadata = {
                     "agenthub_fact_key": fact_key,
                     "agenthub_memory_type": memory_type,
