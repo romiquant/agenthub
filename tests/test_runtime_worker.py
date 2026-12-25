@@ -140,3 +140,74 @@ def test_worker_service_validates_lease_duration_and_identity():
     worker = WorkerService(repository)
     with pytest.raises(ValueError):
         worker.claim_next("")
+
+
+
+def test_worker_checkpoints_are_append_only_and_latest_is_restored():
+    repository, _, _, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+    assert claimed is not None
+    task_id = UUID(task["id"])
+    token = claimed["fencing_token"]
+
+    first = worker.save_checkpoint(
+        task_id,
+        "worker-a",
+        token,
+        {"node": "plan", "completed": ["load_config"]},
+    )
+    second = worker.save_checkpoint(
+        task_id,
+        "worker-a",
+        token,
+        {"node": "analyze", "completed": ["load_config", "query_metrics"]},
+    )
+
+    assert first["attempt"] == 1
+    assert first["sequence"] == 1
+    assert second["sequence"] == 2
+    assert len(repository.checkpoints[task_id]) == 2
+
+    latest = worker.get_latest_checkpoint(task_id, "worker-a", token)
+    assert latest is not None
+    assert latest["id"] == second["id"]
+    assert latest["payload"]["node"] == "analyze"
+
+
+def test_stale_or_expired_worker_cannot_write_or_read_checkpoints():
+    repository, _, _, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+    assert claimed is not None
+    task_id = UUID(task["id"])
+
+    with pytest.raises(LeaseLost):
+        worker.save_checkpoint(
+            task_id,
+            "worker-a",
+            claimed["fencing_token"] + 1,
+            {"node": "stale"},
+        )
+
+    with pytest.raises(ValueError):
+        worker.save_checkpoint(
+            task_id,
+            "worker-a",
+            claimed["fencing_token"],
+            {"payload": float("nan")},
+        )
+
+    stored = repository._rows[("tenant-a", "alice", task_id)]
+    stored["lease_expires_at"] = "2000-01-01T00:00:00+00:00"
+
+    with pytest.raises(LeaseLost):
+        worker.save_checkpoint(
+            task_id,
+            "worker-a",
+            claimed["fencing_token"],
+            {"node": "expired"},
+        )
+
+    with pytest.raises(LeaseLost):
+        worker.get_latest_checkpoint(task_id, "worker-a", claimed["fencing_token"])
+
+    assert repository.checkpoints.get(task_id, []) == []
