@@ -22,6 +22,11 @@ class MemorySource(StrictRequest):
 class MemoryAddRequest(StrictRequest):
     messages: list[Message] = Field(min_length=1, max_length=100)
     source: MemorySource | None = None
+    write_intent: Literal[
+        "explicit_user_request", "runtime_recommendation", "task_local"
+    ] = "runtime_recommendation"
+    user_confirmed: bool = False
+    memory_type: Literal["semantic", "episodic", "procedural"] = "semantic"
 
 
 class MemorySearchRequest(StrictRequest):
@@ -37,3 +42,8 @@ class MemoryUpdateRequest(StrictRequest):
 class MemoryFactUpsertRequest(StrictRequest):
     text: str = Field(min_length=1, max_length=20000)
     source: MemorySource
+    write_intent: Literal[
+        "explicit_user_request", "runtime_recommendation", "task_local"
+    ] = "runtime_recommendation"
+    user_confirmed: bool = False
+    memory_type: Literal["semantic", "episodic", "procedural"] = "semantic"
