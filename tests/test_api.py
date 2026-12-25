@@ -14,7 +14,7 @@ class ApiFakeProvider:
         self.rows = {}
         self.next_id = 1
 
-    def add(self, messages, *, scope, metadata=None):
+    def add(self, messages, *, scope, metadata=None, infer=True):
         memory_id = f"api-{self.next_id}"
         self.next_id += 1
         self.rows[memory_id] = {
@@ -28,15 +28,24 @@ class ApiFakeProvider:
     def search(self, query, *, scope, top_k):
         return {"results": [row for row in self.rows.values() if row["user_id"] == scope][:top_k]}
 
-    def get_all(self, *, scope, top_k):
-        return {"results": [row for row in self.rows.values() if row["user_id"] == scope][:top_k]}
+    def get_all(self, *, scope, top_k, filters=None):
+        return {
+            "results": [
+                row
+                for row in self.rows.values()
+                if row["user_id"] == scope
+                and all(row.get("metadata", {}).get(key) == value for key, value in (filters or {}).items())
+            ][:top_k]
+        }
 
     def get(self, memory_id):
         return self.rows.get(memory_id)
 
-    def update(self, memory_id, *, text):
+    def update(self, memory_id, *, text, metadata=None):
         self.rows[memory_id]["memory"] = text
-        return self.rows[memory_id]
+        if metadata:
+            self.rows[memory_id]["metadata"].update(metadata)
+        return {"message": "updated"}
 
     def delete(self, memory_id):
         del self.rows[memory_id]
@@ -150,5 +159,68 @@ def test_api_rejects_unrecognized_source_fields():
             },
         )
         assert response.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+
+def test_fact_upsert_api_creates_then_updates_same_fact():
+    provider = ApiFakeProvider()
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(
+        provider,
+        fact_lock=__import__("tests.test_memory_service", fromlist=["FakeFactLock"]).FakeFactLock(),
+    )
+    client = TestClient(app)
+    source_one = {"type": "conversation", "id": "conversation-1"}
+    source_two = {"type": "task", "id": "task-2"}
+    try:
+        headers = {"Authorization": f"Bearer {token_for()}"}
+        create = client.put(
+            "/api/v1/memories/facts/profile.backend_language",
+            headers=headers,
+            json={"text": "Uses Go", "source": source_one},
+        )
+        assert create.status_code == 200
+        created = create.json()
+        assert created["action"] == "created"
+        memory_id = created["memory"]["id"]
+
+        update = client.put(
+            "/api/v1/memories/facts/profile.backend_language",
+            headers=headers,
+            json={"text": "Uses Python", "source": source_two},
+        )
+        assert update.status_code == 200
+        updated = update.json()
+        assert updated["action"] == "updated"
+        assert updated["memory"]["id"] == memory_id
+        assert updated["memory"]["memory"] == "Uses Python"
+        assert updated["memory"]["metadata"]["agenthub_sources"] == [source_one, source_two]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_fact_upsert_api_validates_fact_key_and_source():
+    provider = ApiFakeProvider()
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(
+        provider,
+        fact_lock=__import__("tests.test_memory_service", fromlist=["FakeFactLock"]).FakeFactLock(),
+    )
+    client = TestClient(app)
+    try:
+        headers = {"Authorization": f"Bearer {token_for()}"}
+        invalid_key = client.put(
+            "/api/v1/memories/facts/Invalid*Key",
+            headers=headers,
+            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}},
+        )
+        assert invalid_key.status_code == 422
+
+        missing_source = client.put(
+            "/api/v1/memories/facts/profile.language",
+            headers=headers,
+            json={"text": "Uses Python"},
+        )
+        assert missing_source.status_code == 422
     finally:
         app.dependency_overrides.clear()
