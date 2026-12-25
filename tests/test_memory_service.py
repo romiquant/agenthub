@@ -135,3 +135,26 @@ def test_search_rejects_provider_result_from_another_scope():
     service = MemoryService(LeakyProvider())
     with pytest.raises(RuntimeError, match="outside the requested scope"):
         service.search(principal(), "secret", 5)
+
+
+
+def test_add_persists_source_metadata_under_agenthub_namespace():
+    provider = FakeProvider()
+    service = MemoryService(provider)
+    source = {
+        "type": "task",
+        "id": "task-123",
+        "message_id": "message-456",
+        "skill_id": "incident-investigation",
+    }
+
+    added = service.add(
+        principal(),
+        [{"role": "user", "content": "Investigate consumer lag"}],
+        source=source,
+    )
+    memory_id = added["results"][0]["id"]
+
+    assert provider.rows[memory_id]["metadata"] == {"agenthub_source": source}
+    assert provider.calls[0][0] == "add"
+    assert provider.calls[0][2] == {"agenthub_source": source}
