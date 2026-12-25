@@ -43,6 +43,8 @@ def test_github_repository_tool_uses_fixed_host_allowlist_and_optional_token():
                 "default_branch": "main",
                 "private": False,
                 "html_url": "https://github.com/romiquant/agenthub",
+                "token": "this-must-not-be-returned",
+                "authorization": "Bearer this-must-not-be-returned",
                 "owner": {"login": "romiquant"},
             },
         )
@@ -65,6 +67,9 @@ def test_github_repository_tool_uses_fixed_host_allowlist_and_optional_token():
             "private": False,
             "html_url": "https://github.com/romiquant/agenthub",
         }
+        assert "token" not in result
+        assert "authorization" not in result
+        assert "this-must-not-be-returned" not in str(result)
         assert len(seen) == 1
         assert seen[0].url.path == "/repos/romiquant/agenthub"
     finally:
