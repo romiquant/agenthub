@@ -16,6 +16,8 @@ class MemoryProvider(Protocol):
 
     def delete(self, memory_id: str) -> dict[str, Any]: ...
 
+    def close(self) -> None: ...
+
 
 class Mem0Provider:
     """Adapter for the self-hosted Mem0 OSS Memory API (not the hosted MemoryClient)."""
@@ -40,3 +42,6 @@ class Mem0Provider:
 
     def delete(self, memory_id: str) -> dict[str, Any]:
         return self._memory.delete(memory_id)
+
+    def close(self) -> None:
+        self._memory.close()
