@@ -1,3 +1,7 @@
+import os
+import sys
+from types import SimpleNamespace
+
 from app.config import Settings
 from app.memory import factory
 
@@ -13,10 +17,12 @@ class FakeMemory:
 
 
 def test_factory_builds_configured_mem0_oss_provider(tmp_path, monkeypatch):
-    monkeypatch.setattr(factory, "Memory", FakeMemory)
+    monkeypatch.delenv("MEM0_TELEMETRY", raising=False)
+    monkeypatch.setitem(sys.modules, "mem0", SimpleNamespace(Memory=FakeMemory))
     history_path = tmp_path / "history" / "mem0.db"
     settings = Settings(
         openai_api_key="test-key",
+        mem0_telemetry=False,
         mem0_history_db_path=str(history_path),
         postgres_host="db",
         postgres_port=5432,
@@ -33,6 +39,7 @@ def test_factory_builds_configured_mem0_oss_provider(tmp_path, monkeypatch):
 
     assert isinstance(provider, factory.Mem0Provider)
     assert provider._memory is FakeMemory.instance
+    assert os.environ["MEM0_TELEMETRY"] == "false"
     assert history_path.parent.is_dir()
 
     config = FakeMemory.received_config
