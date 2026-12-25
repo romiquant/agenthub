@@ -15,9 +15,10 @@ The current development milestone is the long-term Memory Service:
 - PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
 - Deterministic Memory Policy for write intent, user confirmation, memory type, task-local rejection, and common credential-pattern blocking.
 - Runtime task lifecycle API: submit, get, and cancel with PostgreSQL-backed task/event persistence.
+- Internal Worker lease primitives: atomic pending-task claim, heartbeat, and fencing-token-guarded completion/cancellation.
 - Unit, API, adapter-contract, PostgreSQL lock/task repository, and opt-in Mem0 integration tests.
 
-The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md).
+The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md). Worker ownership, lease renewal, and fencing are specified in [Worker Lease and Fencing](docs/architecture/worker-lease.md).
 
 ### Architecture
 
@@ -90,9 +91,11 @@ For a new Docker Compose database volume, the initialization scripts create the 
 ```bash
 docker compose exec -T postgres psql -U agenthub -d agenthub \
   < migrations/002_agent_runtime.sql
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/003_worker_lease.sql
 ```
 
-The task API currently persists requests and supports status lookup and cancellation. There is no Worker yet, so tasks remain PENDING; execution, leases, fencing, checkpoints, retry/recovery and Kafka dispatch are not implemented in this milestone.
+The task API persists requests and supports status lookup and cancellation. The internal Worker service can claim PENDING tasks, renew leases, and perform fenced terminal updates. A long-running Worker process, expired-lease reassignment, checkpoint restore, Skill execution, retry/recovery and Kafka dispatch are not implemented yet. Claimed tasks can remain RUNNING after a Worker disappears; automatic recovery waits for the checkpoint milestone.
 
 ## Tests
 
@@ -129,7 +132,7 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 ## Roadmap
 
 1. Complete Memory Service behavior and real Mem0 + pgvector integration.
-2. Add Worker claim, lease expiry, heartbeat, and fencing tokens.
+2. Add Worker process loop and expired-lease recovery with checkpoint-aware restart.
 3. Add checkpoint persistence and recovery, then integrate LangGraph.
 4. Add memory retrieval context budgeting and stronger provenance/deletion policy.
 5. Add Connectors and Skills, beginning with GitHub code analysis.
