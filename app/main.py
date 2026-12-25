@@ -1,7 +1,8 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+import psycopg
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 
 from app.auth import Principal, get_principal
@@ -21,14 +22,19 @@ async def lifespan(app: FastAPI):
     logger.info("stopping AgentHub Memory Service")
 
 
-app = FastAPI(title="AgentHub Memory Service", version="0.1.0", lifespan=lifespan)
 settings = get_settings()
+app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 
 
 @app.middleware("http")
 async def request_logging(request: Request, call_next):
     response = await call_next(request)
-    logger.info("request method=%s path=%s status=%s", request.method, request.url.path, response.status_code)
+    logger.info(
+        "request method=%s path=%s status=%s",
+        request.method,
+        request.url.path,
+        response.status_code,
+    )
     return response
 
 
@@ -39,8 +45,22 @@ def liveness():
 
 @app.get("/health/ready", tags=["health"])
 def readiness():
-    # Dependency initialization is lazy; this endpoint intentionally reports process readiness only.
-    return {"status": "ready"}
+    try:
+        # Force construction of the configured Mem0 adapter and verify PostgreSQL connectivity.
+        get_memory_service()
+        with psycopg.connect(
+            host=settings.postgres_host,
+            port=settings.postgres_port,
+            dbname=settings.postgres_db,
+            user=settings.postgres_user,
+            password=settings.postgres_password,
+            connect_timeout=2,
+        ) as connection:
+            connection.execute("SELECT 1")
+        return {"status": "ready"}
+    except Exception:
+        logger.exception("readiness check failed")
+        raise HTTPException(status_code=503, detail="Memory dependencies are not ready") from None
 
 
 @app.post(f"{settings.api_prefix}/memories")
@@ -72,13 +92,29 @@ def search_memories(
 
 @app.get(f"{settings.api_prefix}/memories")
 def list_memories(
+    limit: int = Query(default=20, ge=1, le=100),
     principal: Principal = Depends(get_principal),
     service: MemoryService = Depends(get_memory_service),
 ):
     try:
-        return service.get_all(principal)
+        return service.get_all(principal, limit)
     except Exception:
         logger.exception("memory list failed")
+        raise HTTPException(status_code=502, detail="Memory provider failed") from None
+
+
+@app.get(f"{settings.api_prefix}/memories/{{memory_id}}")
+def get_memory(
+    memory_id: str,
+    principal: Principal = Depends(get_principal),
+    service: MemoryService = Depends(get_memory_service),
+):
+    try:
+        return service.get(principal, memory_id)
+    except MemoryNotFound:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found") from None
+    except Exception:
+        logger.exception("memory get failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
 
 
@@ -90,7 +126,7 @@ def update_memory(
     service: MemoryService = Depends(get_memory_service),
 ):
     try:
-        return service.update(principal, memory_id, body.data)
+        return service.update(principal, memory_id, body.text)
     except MemoryNotFound:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found") from None
     except Exception:
