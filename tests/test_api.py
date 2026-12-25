@@ -65,6 +65,14 @@ def test_memory_crud_api_and_tenant_isolation():
         assert create.status_code == 200
         memory_id = create.json()["results"][0]["id"]
 
+        searched = client.post(
+            "/api/v1/memories/search",
+            headers=headers,
+            json={"query": "Which language do I use?", "limit": 5},
+        )
+        assert searched.status_code == 200
+        assert any(item["id"] == memory_id for item in searched.json()["results"])
+
         listed = client.get("/api/v1/memories?limit=10", headers=headers)
         assert listed.status_code == 200
         assert len(listed.json()["results"]) == 1
