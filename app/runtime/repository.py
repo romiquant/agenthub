@@ -82,6 +82,7 @@ class PostgresTaskRepository:
             "started_at",
             "finished_at",
             "cancel_requested_at",
+            "lease_expires_at",
         ):
             if result.get(field) is not None:
                 result[field] = result[field].isoformat()
@@ -194,7 +195,15 @@ class PostgresTaskRepository:
                     row = updated
         return self._serialize(row)
 
+    @staticmethod
+    def _validate_lease_args(worker_id: str, lease_seconds: int) -> None:
+        if not worker_id or len(worker_id) > 128:
+            raise ValueError("worker_id must contain 1 to 128 characters")
+        if not 5 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 5 and 3600")
+
     def claim_next(self, worker_id: str, lease_seconds: int) -> dict[str, Any] | None:
+        self._validate_lease_args(worker_id, lease_seconds)
         with self._connection() as connection:
             with connection.transaction():
                 candidate = connection.execute(
@@ -254,6 +263,9 @@ class PostgresTaskRepository:
         fencing_token: int,
         lease_seconds: int,
     ) -> dict[str, Any]:
+        self._validate_lease_args(worker_id, lease_seconds)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
         with self._connection() as connection:
             row = connection.execute(
                 """
@@ -282,6 +294,8 @@ class PostgresTaskRepository:
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
         if target_state not in {
             TaskStatus.SUCCEEDED,
             TaskStatus.FAILED,
@@ -437,6 +451,9 @@ class InMemoryTaskRepository:
                 "updated_at": now,
                 "started_at": None,
                 "finished_at": None,
+                "lease_owner": None,
+                "lease_expires_at": None,
+                "fencing_token": 0,
             }
             self._rows[(principal.tenant_id, principal.user_id, task_id)] = row
             self.events.append(
@@ -516,6 +533,9 @@ class InMemoryTaskRepository:
         fencing_token: int,
         lease_seconds: int,
     ) -> dict[str, Any]:
+        PostgresTaskRepository._validate_lease_args(worker_id, lease_seconds)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
         from datetime import timedelta
 
         with self._lock:
@@ -536,6 +556,8 @@ class InMemoryTaskRepository:
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
         if target_state not in {
             TaskStatus.SUCCEEDED,
             TaskStatus.FAILED,
