@@ -1,4 +1,5 @@
 import time
+from contextlib import contextmanager
 
 import jwt
 from fastapi.testclient import TestClient
@@ -7,6 +8,12 @@ from app.config import get_settings
 from app.dependencies import get_memory_service
 from app.main import app
 from app.memory.service import MemoryService
+
+
+class ApiFactLock:
+    @contextmanager
+    def hold(self, scope, fact_key):
+        yield
 
 
 class ApiFakeProvider:
@@ -168,7 +175,7 @@ def test_fact_upsert_api_creates_then_updates_same_fact():
     provider = ApiFakeProvider()
     app.dependency_overrides[get_memory_service] = lambda: MemoryService(
         provider,
-        fact_lock=__import__("tests.test_memory_service", fromlist=["FakeFactLock"]).FakeFactLock(),
+        fact_lock=ApiFactLock(),
     )
     client = TestClient(app)
     source_one = {"type": "conversation", "id": "conversation-1"}
