@@ -87,3 +87,22 @@ Use a real PostgreSQL service to verify:
 - stale tokens cannot complete tasks;
 - a cancellation request is acknowledged by a Worker as CANCELLED;
 - failed conditional writes produce no state or event changes.
+
+
+## 9. Implementation boundary
+
+Implemented:
+- PostgreSQL atomic claim of one PENDING task.
+- Monotonic fencing token on each claim.
+- Conditional heartbeat using database time.
+- Fenced terminal success/failure/cancellation writes.
+- Atomic task event insertion for claim and terminal transition.
+- In-memory repository tests and PostgreSQL concurrency/expiry tests.
+
+Not implemented yet:
+- A long-running Worker process/poll loop.
+- Reassignment/reclaim of expired RUNNING tasks.
+- Checkpoint serialization and restore.
+- Skill/Graph execution or connector side-effect idempotency.
+
+An expired task deliberately stays RUNNING until a checkpoint-aware recovery policy is implemented. The Worker is not permitted to revive an expired lease or finish with an expired token.
