@@ -4,7 +4,7 @@
 
 AgentHub connects external systems through **Connectors**, packages professional capabilities as **Skills**, and executes long-running work through a reliable **Agent Runtime**.
 
-## Current milestone: Memory Service
+## Current implementation: Memory Service + Runtime Task Lifecycle
 
 The current development milestone is the long-term Memory Service:
 - FastAPI API for add, semantic search, list, get, update, delete, and deterministic fact-key upsert.
@@ -14,9 +14,10 @@ The current development milestone is the long-term Memory Service:
 - JWT-derived tenant/user scope; clients cannot choose their own memory namespace.
 - PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
 - Deterministic Memory Policy for write intent, user confirmation, memory type, task-local rejection, and common credential-pattern blocking.
-- Unit, API, adapter-contract, PostgreSQL lock, and opt-in Mem0 integration tests.
+- Runtime task lifecycle API: submit, get, and cancel with PostgreSQL-backed task/event persistence.
+- Unit, API, adapter-contract, PostgreSQL lock/task repository, and opt-in Mem0 integration tests.
 
-The detailed design, including API contracts, data isolation, Mem0 OSS method mapping, storage, and test strategy, is in [Memory Service Technical Design](docs/architecture/memory-service.md). The deterministic write gates and Runtime contract are described in [Memory Write Policy](docs/architecture/memory-write-policy.md). The extraction boundary between durable memories and temporary task context is described in [Memory Write Policy](docs/architecture/memory-write-policy.md).
+The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md).
 
 ### Architecture
 
@@ -27,6 +28,8 @@ Client -- Bearer JWT (sub + tenant_id) --> FastAPI
   --> Mem0 OSS Memory
   --> PostgreSQL + pgvector
   --> SQLite history store
+
+Task API -- Bearer JWT --> TaskService --> PostgreSQL (agent_tasks + agent_task_events)
 ```
 
 Mem0 is the memory engine, not the authorization boundary. AgentHub derives the Mem0 user scope from verified JWT claims. Single-record get/update/delete operations verify record ownership before returning or mutating data.
@@ -64,6 +67,8 @@ curl -X POST http://localhost:8000/api/v1/memories \
 ```
 
 API endpoints:
+
+Memory:
 - `POST /api/v1/memories` (default recommendation returns `202 confirmation_required`; send `write_intent=explicit_user_request` only when the user directly asked to remember, or `user_confirmed=true` after a real confirmation action)
 - `POST /api/v1/memories/search`
 - `GET /api/v1/memories?limit=20`
@@ -72,6 +77,22 @@ API endpoints:
 - `PUT /api/v1/memories/facts/{fact_key}` with `{"text":"...","source":{"type":"task","id":"task-123"},"write_intent":"explicit_user_request"}`
 - `DELETE /api/v1/memories/{memory_id}`
 - `GET /health/live`, `GET /health/ready`
+
+Runtime tasks:
+- `POST /api/v1/tasks` (returns HTTP 202 and a durable PENDING task)
+- `GET /api/v1/tasks/{task_id}`
+- `POST /api/v1/tasks/{task_id}/cancel`
+
+## Database migrations
+
+For a new Docker Compose database volume, the initialization scripts create the vector extension and Runtime task tables automatically. For an existing PostgreSQL volume, initialization scripts are not re-run; apply the Runtime migration explicitly:
+
+```bash
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/002_agent_runtime.sql
+```
+
+The task API currently persists requests and supports status lookup and cancellation. There is no Worker yet, so tasks remain PENDING; execution, leases, fencing, checkpoints, retry/recovery and Kafka dispatch are not implemented in this milestone.
 
 ## Tests
 
@@ -107,7 +128,8 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 
 ## Roadmap
 
-1. Complete Memory Service behavior and persistence integration.
-2. Add memory provenance, conflict policy, deletion semantics, and token-budgeted retrieval.
-3. Implement Agent Runtime task lifecycle and durable recovery.
-4. Add Connectors and Skills, beginning with GitHub code analysis.
+1. Complete Memory Service behavior and real Mem0 + pgvector integration.
+2. Add Worker claim, lease expiry, heartbeat, and fencing tokens.
+3. Add checkpoint persistence and recovery, then integrate LangGraph.
+4. Add memory retrieval context budgeting and stronger provenance/deletion policy.
+5. Add Connectors and Skills, beginning with GitHub code analysis.
