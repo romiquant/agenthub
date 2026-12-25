@@ -103,7 +103,7 @@ def test_concurrent_memory_fact_upserts_keep_one_record_and_both_sources():
 
     def upsert(args):
         value, source = args
-        return service.upsert_fact(principal, "profile.backend_language", value, source)
+        return service.upsert_fact(principal, "profile.backend_language", value, source, write_intent="explicit_user_request")
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
