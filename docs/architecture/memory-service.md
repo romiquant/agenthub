@@ -265,6 +265,9 @@ Mem0 OSS 使用 SQLite 保存记忆变化历史。配置 `history_db_path` 指�
     {"role": "user", "content": "后端服务主要使用 Python。"},
     {"role": "assistant", "content": "了解，后续建议会优先考虑 Python。"}
   ],
+  "write_intent": "explicit_user_request",
+  "user_confirmed": false,
+  "memory_type": "semantic",
   "source": {
     "type": "conversation",
     "id": "conversation-123",
