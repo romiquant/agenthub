@@ -73,7 +73,7 @@ def test_stale_worker_token_cannot_heartbeat_or_finish():
     assert claimed is not None
 
     with pytest.raises(LeaseLost):
-        worker.heartbeat(UUID(task["id"]), "worker-a", claimed["fencing_token"] - 1)
+        worker.heartbeat(UUID(task["id"]), "worker-a", claimed["fencing_token"] + 1)
 
     with pytest.raises(LeaseLost):
         worker.succeed(UUID(task["id"]), "worker-a", claimed["fencing_token"] + 1)
