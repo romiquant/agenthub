@@ -110,6 +110,13 @@ def test_concurrent_fact_upserts_create_only_one_memory():
             if row.get("metadata", {}).get("agenthub_fact_key") == fact_key
         ]
         assert len(matching) == 1
-        assert set(matching[0]["metadata"]["agenthub_sources"]) == {source_a, source_b}
+        actual_sources = {
+            (source["type"], source["id"])
+            for source in matching[0]["metadata"]["agenthub_sources"]
+        }
+        assert actual_sources == {
+            (source_a["type"], source_a["id"]),
+            (source_b["type"], source_b["id"]),
+        }
     finally:
         service.close()
