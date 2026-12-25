@@ -21,12 +21,14 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        if get_memory_service.cache_info().currsize:
-            try:
+        try:
+            if get_memory_service.cache_info().currsize:
                 get_memory_service().close()
-            except Exception:
-                logger.exception("failed to close Mem0 resources")
-        logger.info("stopping AgentHub Memory Service")
+        except Exception:
+            logger.exception("failed to close Mem0 resources")
+        finally:
+            get_memory_service.cache_clear()
+            logger.info("stopping AgentHub Memory Service")
 
 
 settings = get_settings()
@@ -63,7 +65,11 @@ def readiness():
             password=settings.postgres_password,
             connect_timeout=2,
         ) as connection:
-            connection.execute("SELECT 1")
+            vector_extension = connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
+            ).fetchone()
+            if not vector_extension or not vector_extension[0]:
+                raise RuntimeError("PostgreSQL pgvector extension is not installed")
         return {"status": "ready"}
     except Exception:
         logger.exception("readiness check failed")
