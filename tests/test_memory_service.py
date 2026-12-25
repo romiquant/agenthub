@@ -113,7 +113,7 @@ def test_owner_can_get_update_and_delete_memory():
     assert service.get(owner, memory_id)["memory"] == "old value"
     updated = service.update(owner, memory_id, "new value")
     assert updated["memory"] == "new value"
-    assert updated["metadata"] == {}
+    assert updated["metadata"] == {"agenthub_memory_type": "semantic", "agenthub_write_intent": "explicit_user_request", "agenthub_user_confirmed": False}
     assert service.delete(owner, memory_id)["deleted"] is True
     assert memory_id not in provider.rows
 
@@ -279,6 +279,7 @@ def test_fact_upsert_raises_conflict_if_key_has_duplicate_records():
             "project.language",
             "third",
             {"type": "manual", "id": "manual-1"},
+            write_intent="explicit_user_request",
         )
 
 
