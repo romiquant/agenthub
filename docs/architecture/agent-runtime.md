@@ -1,0 +1,174 @@
+# Agent Runtime — Task Lifecycle Foundation
+
+- Project: AgentHub
+- Module: Agent Runtime
+- Version: 0.1
+- Status: Design baseline
+- Runtime language: Python 3.12
+- Persistence: PostgreSQL 16
+
+## 1. Purpose and scope
+
+Agent Runtime owns the lifecycle of work submitted to AgentHub. A task is a durable unit of execution that survives an HTTP request and can later be claimed by a Worker.
+
+This milestone creates the durable task record, state machine, event history, and user-scoped task APIs. It does not execute a Skill or call an LLM yet.
+
+### In scope
+- Submit a task and return a durable task ID.
+- Read task status and result within the authenticated tenant/user scope.
+- Request cancellation.
+- Enforce legal state transitions in application code and database updates.
+- Append a task event in the same transaction as every state change.
+- Use optimistic version checks to prevent stale updates.
+
+### Out of scope
+- LangGraph graph execution and checkpoint integration.
+- Worker polling, task claiming, leases, heartbeat, fencing tokens.
+- Kafka/Redis scheduling or an Outbox.
+- Human approval workflow execution.
+- Model Gateway, Skill Engine, Connector Runtime.
+
+These are follow-up milestones. The first runtime increment should not introduce Kafka before a Worker and a real asynchronous dispatch requirement exist.
+
+## 2. Core concepts
+
+### 2.1 Task vs. Memory
+
+| Task | Long-term Memory |
+|---|---|
+| One execution request | Reusable knowledge across tasks |
+| Has lifecycle state and result | Has content, type, source and retrieval metadata |
+| Mutable while running | Updated under Memory Policy |
+| PostgreSQL task tables | Mem0 OSS + pgvector |
+| Cancel/retry/recover | Retrieve/update/delete |
+
+Task input, intermediate execution state, tool outputs, and checkpoints must not be copied into long-term Memory by default.
+
+### 2.2 State machine
+
+States:
+- PENDING: accepted and waiting for a Worker.
+- RUNNING: currently owned by a Worker (claiming/leases arrive in a later milestone).
+- WAITING_APPROVAL: paused for a human decision.
+- SUCCEEDED: completed successfully.
+- FAILED: execution ended with an error.
+- CANCELLED: cancellation completed.
+
+Allowed transitions:
+
+| From | To | Meaning |
+|---|---|---|
+| PENDING | RUNNING | Worker claims task |
+| PENDING | CANCELLED | Cancel before execution |
+| RUNNING | WAITING_APPROVAL | Execution requests approval |
+| RUNNING | SUCCEEDED | Execution completed |
+| RUNNING | FAILED | Execution failed |
+| RUNNING | CANCELLED | Worker acknowledges cancellation |
+| WAITING_APPROVAL | PENDING | Approval granted and task is resumable |
+| WAITING_APPROVAL | CANCELLED | Cancel while waiting |
+| FAILED | PENDING | Explicit retry |
+
+Terminal states are SUCCEEDED and CANCELLED. FAILED is terminal until an explicit retry creates a new transition back to PENDING.
+
+The state machine is centralized in TaskStateMachine; HTTP handlers must not assign state fields directly.
+
+## 3. Persistence model
+
+### 3.1 agent_tasks
+
+| Column | Purpose |
+|---|---|
+| id | UUID task ID |
+| tenant_id, user_id | Authoritative ownership from JWT |
+| task_type | Runtime operation / Skill identifier |
+| input | JSONB task input |
+| state | State machine state |
+| result, error | Terminal output or structured error |
+| version | Monotonic optimistic concurrency version |
+| attempt | Execution attempt count; incremented when a Worker claims later |
+| cancel_requested_at | Cooperative cancel signal for a running Worker |
+| created_at, updated_at, started_at, finished_at | Lifecycle timestamps |
+
+Indexes:
+- (tenant_id, user_id, created_at DESC) for user task history.
+- (state, created_at) for future Worker claim scans.
+
+### 3.2 agent_task_events
+
+Append-only state-change history. Each row stores the task ID, tenant/user, event type, from/to state, task version, JSON payload and timestamp.
+
+The task row update and corresponding event insert happen in one PostgreSQL transaction. The event table is an audit trail, not the source of truth; agent_tasks.state is authoritative.
+
+## 4. API
+
+All task APIs require the same verified Bearer JWT as Memory Service. Tenant and user IDs are always read from Principal, never from request JSON.
+
+### Submit
+
+POST /api/v1/tasks
+
+Request:
+
+~~~json
+{
+  "task_type": "skill_execution",
+  "input": {
+    "skill_id": "incident-investigation",
+    "prompt": "Investigate why Kafka consumer lag is growing"
+  }
+}
+~~~
+
+Response: HTTP 202 with task ID, state PENDING, version 0, and timestamps.
+
+### Get
+
+GET /api/v1/tasks/{task_id}
+
+Returns task metadata, input, state, result/error and timestamps. A task belonging to another tenant/user returns 404, indistinguishable from an unknown task ID.
+
+### Cancel
+
+POST /api/v1/tasks/{task_id}/cancel
+
+- PENDING and WAITING_APPROVAL: transition immediately to CANCELLED.
+- RUNNING: set cancel_requested_at and append CANCEL_REQUESTED; the state remains RUNNING until a Worker acknowledges cancellation.
+- Terminal states: return the existing task unchanged (idempotent).
+
+## 5. Concurrency and transactional behavior
+
+- Every normal state transition uses WHERE id = ? AND version = ? AND state = ? and increments version.
+- If the version/state predicate matches no row, the update is stale and the service returns a conflict; it must not overwrite newer state.
+- Every state update and event insertion occur in the same transaction.
+- The task row is read with SELECT ... FOR UPDATE for cancellation, so repeated cancel requests are serialized.
+- Tenant/user scope is included in every task read/update query.
+
+This milestone does not yet claim distributed execution or recovery. Version checks provide optimistic concurrency for the API/state machine; Worker leases and fencing tokens are separate follow-up mechanisms.
+
+## 6. Error semantics
+
+| HTTP | Meaning |
+|---|---|
+| 202 | Task accepted |
+| 200 | Task read or cancellation request accepted |
+| 401 | Missing/invalid Bearer JWT |
+| 404 | Task unknown or not owned by caller |
+| 409 | Stale version or illegal transition |
+| 422 | Invalid task type/input |
+
+Database details and stack traces are never returned to clients.
+
+## 7. Testing
+
+- Pure state-machine transition tests, including illegal transitions and terminal-state behavior.
+- Service tests for task creation, task isolation, cancellation idempotency and RUNNING cancellation signaling.
+- PostgreSQL repository tests for task/event atomicity, tenant isolation, version increments and concurrent cancellation.
+- API tests for authentication, submission, get, cancel, 404 isolation and request validation.
+
+## 8. Follow-up sequence
+
+1. Worker claim loop using FOR UPDATE SKIP LOCKED.
+2. Lease ownership and expiry; heartbeat; fencing token checked on every Worker write.
+3. Checkpoint persistence and LangGraph checkpointer integration.
+4. Recovery of expired RUNNING tasks from the latest checkpoint.
+5. Outbox/Kafka only when asynchronous dispatch is introduced and database-to-queue consistency must be guaranteed.
