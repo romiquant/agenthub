@@ -66,7 +66,7 @@ Memory 不能被当作任务执行状态数据库，Checkpoint 也不应作为�
 
 首版使用 Mem0 OSS 的同步 `Memory` 类。FastAPI 路由采用同步 `def` Handler，由 FastAPI 在线程池执行阻塞调用，避免同步模型/数据库 I/O 阻塞 Async Event Loop。
 
-当前不混用 `Memory` 与 `AsyncMemory`。只有在后续压测确认同步线程池成为瓶颈时，才评估完整切换到 Mem0 `AsyncMemory`。
+当前不混用 `Memory` 与 `AsyncMemory`。只有在后续压测确认同步线程池成为瓶颈时，才评估完整切换到 Mem0 `AsyncMemory`。服务进程退出时通过 Provider 的 `close()` 释放 Mem0 的 SQLite History Store 等资源。
 
 ## 3. 总体架构
 
