@@ -356,7 +356,7 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 - PostgreSQL 数据 Volume；
 - Mem0 SQLite History Volume。
 
-密钥放在本地 `.env`，提交 `.env.example`，`.env` 必须加入 `.gitignore`。默认密码和开发 JWT Secret 不能用于公开部署。
+密钥放在本地 `.env`，提交 `.env.example`，`.env` 必须加入 `.gitignore`。默认密码和开发 JWT Secret 不能用于公开部署。`MEM0_TELEMETRY=false` 默认关闭 Mem0 匿名遥测，只有明确 opt-in 时才开启。
 
 ## 12. 实施顺序与验收标准
 
