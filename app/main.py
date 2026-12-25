@@ -89,7 +89,7 @@ def add_memories(
 ):
     messages = [message.model_dump() for message in body.messages]
     try:
-        source = body.source.model_dump() if body.source else None
+        source = body.source.model_dump(exclude_none=True) if body.source else None
         return service.add(principal, messages, source=source)
     except Exception:
         logger.exception("memory add failed")
