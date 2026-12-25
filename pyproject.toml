@@ -30,6 +30,7 @@ pythonpath = ["."]
 addopts = "-q"
 markers = [
   "integration: requires PostgreSQL, pgvector and an LLM API key",
+  "postgres: requires PostgreSQL for database-backed lock tests",
 ]
 
 [tool.ruff]
