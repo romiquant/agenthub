@@ -1,14 +1,18 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 
 from app.auth import Principal
 from app.config import get_settings
-from app.runtime.repository import PostgresTaskRepository
+from app.runtime.repository import (
+    CancellationRequested,
+    LeaseLost,
+    PostgresTaskRepository,
+)
 from app.runtime.state import TaskStatus
 
 
@@ -24,7 +28,11 @@ pytestmark = [
 @pytest.fixture(scope="module", autouse=True)
 def create_runtime_schema():
     settings = get_settings()
-    migration = Path(__file__).resolve().parents[1] / "migrations" / "002_agent_runtime.sql"
+    migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+    migrations = [
+        migrations_dir / "002_agent_runtime.sql",
+        migrations_dir / "003_worker_lease.sql",
+    ]
     connection_info = {
         "host": settings.postgres_host,
         "port": settings.postgres_port,
@@ -34,7 +42,8 @@ def create_runtime_schema():
         "connect_timeout": 5,
     }
     with psycopg.connect(**connection_info) as connection:
-        connection.execute(migration.read_text(encoding="utf-8"), prepare=False)
+        for migration in migrations:
+            connection.execute(migration.read_text(encoding="utf-8"), prepare=False)
 
 
 def _event_count(task_id: str) -> int:
@@ -65,7 +74,7 @@ def test_postgres_task_create_get_and_tenant_isolation():
     assert task["state"] == TaskStatus.PENDING.value
     assert task["version"] == 0
     assert task["input"]["skill_id"] == "incident-investigation"
-    assert repository.get_task(owner, __import__("uuid").UUID(task["id"]))["id"] == task["id"]
+    assert repository.get_task(owner, UUID(task["id"]))["id"] == task["id"]
 
     other_tenant = Principal(tenant_id="another-tenant", user_id=owner.user_id)
     assert repository.get_task(other_tenant, __import__("uuid").UUID(task["id"])) is None
@@ -128,3 +137,140 @@ def test_concurrent_postgres_cancellation_writes_one_event():
     assert all(item["state"] == TaskStatus.CANCELLED.value for item in results)
     assert {item["version"] for item in results} == {1}
     assert _event_count(task["id"]) == 2
+
+
+
+def test_postgres_worker_claim_heartbeat_and_fenced_completion():
+    repository = PostgresTaskRepository(get_settings())
+    owner = Principal(tenant_id="runtime-worker-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "execute once"})
+
+    claimed = repository.claim_next("worker-a", lease_seconds=30)
+    assert claimed is not None
+    assert claimed["id"] == task["id"]
+    assert claimed["state"] == TaskStatus.RUNNING.value
+    assert claimed["attempt"] == 1
+    assert claimed["version"] == 1
+    assert claimed["fencing_token"] == 1
+    assert claimed["lease_owner"] == "worker-a"
+    assert repository.claim_next("worker-b", lease_seconds=30) is None
+
+    heartbeat = repository.heartbeat(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+        lease_seconds=30,
+    )
+    assert heartbeat["version"] == 1
+    assert heartbeat["lease_owner"] == "worker-a"
+
+    finished = repository.finish_task(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+        TaskStatus.SUCCEEDED,
+        result={"summary": "completed"},
+    )
+    assert finished["state"] == TaskStatus.SUCCEEDED.value
+    assert finished["version"] == 2
+    assert finished["result"] == {"summary": "completed"}
+    assert finished["lease_owner"] is None
+    assert _event_count(task["id"]) == 3
+
+
+def test_postgres_expired_or_stale_worker_lease_is_rejected():
+    repository = PostgresTaskRepository(get_settings())
+    settings = get_settings()
+    owner = Principal(tenant_id="runtime-worker-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "expire lease"})
+    claimed = repository.claim_next("worker-a", lease_seconds=30)
+    assert claimed is not None
+
+    with psycopg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        dbname=settings.postgres_db,
+        user=settings.postgres_user,
+        password=settings.postgres_password,
+    ) as connection:
+        connection.execute(
+            "UPDATE agent_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = %s",
+            (UUID(task["id"]),),
+        )
+
+    with pytest.raises(LeaseLost):
+        repository.heartbeat(
+            UUID(task["id"]),
+            "worker-a",
+            claimed["fencing_token"],
+            lease_seconds=30,
+        )
+
+    with pytest.raises(LeaseLost):
+        repository.finish_task(
+            UUID(task["id"]),
+            "worker-a",
+            claimed["fencing_token"],
+            TaskStatus.SUCCEEDED,
+            result={"should_not_write": True},
+        )
+
+    assert _event_count(task["id"]) == 2
+    current = repository.get_task(owner, UUID(task["id"]))
+    assert current["state"] == TaskStatus.RUNNING.value
+    assert current["version"] == 1
+
+
+def test_postgres_cancellation_requires_worker_acknowledgement():
+    repository = PostgresTaskRepository(get_settings())
+    owner = Principal(tenant_id="runtime-worker-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "cancel running"})
+    claimed = repository.claim_next("worker-a", lease_seconds=30)
+    assert claimed is not None
+
+    requested = repository.cancel_task(owner, UUID(task["id"]))
+    assert requested["state"] == TaskStatus.RUNNING.value
+    assert requested["cancel_requested_at"] is not None
+
+    with pytest.raises(CancellationRequested):
+        repository.finish_task(
+            UUID(task["id"]),
+            "worker-a",
+            claimed["fencing_token"],
+            TaskStatus.SUCCEEDED,
+            result={"late": True},
+        )
+
+    cancelled = repository.finish_task(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+        TaskStatus.CANCELLED,
+    )
+    assert cancelled["state"] == TaskStatus.CANCELLED.value
+    assert cancelled["version"] == 3
+    assert _event_count(task["id"]) == 4
+
+
+def test_concurrent_workers_claim_distinct_pending_tasks():
+    repository = PostgresTaskRepository(get_settings())
+    owner = Principal(tenant_id="runtime-worker-test", user_id=f"user-{uuid4().hex}")
+    tasks = [
+        repository.create_task(owner, "skill_execution", {"sequence": index})
+        for index in range(4)
+    ]
+
+    worker_ids = [f"worker-{index}" for index in range(4)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        claimed = list(
+            pool.map(
+                lambda worker_id: repository.claim_next(worker_id, lease_seconds=30),
+                worker_ids,
+            )
+        )
+
+    claimed_tasks = [task for task in claimed if task is not None]
+    assert len(claimed_tasks) == len(tasks)
+    assert len({task["id"] for task in claimed_tasks}) == len(tasks)
+    assert {task["attempt"] for task in claimed_tasks} == {1}
+    assert {task["fencing_token"] for task in claimed_tasks} == {1}
