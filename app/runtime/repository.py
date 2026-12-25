@@ -1,6 +1,5 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -200,8 +199,97 @@ class PostgresTaskRepository:
         )
 
 
-class MemoryTaskRepository:
-    """A small in-memory implementation for unit/API tests."""
+class InMemoryTaskRepository:
+    """Thread-safe in-memory task repository for unit and API tests."""
 
     def __init__(self):
+        from threading import RLock
+
+        from uuid import uuid4
+        from datetime import datetime, timezone
+
+        self._lock = RLock()
+        self._uuid4 = uuid4
+        self._datetime = datetime
+        self._timezone = timezone
         self._rows: dict[tuple[str, str, UUID], dict[str, Any]] = {}
+        self.events: list[dict[str, Any]] = []
+
+    def create_task(
+        self,
+        principal: Principal,
+        task_type: str,
+        task_input: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._lock:
+            task_id = self._uuid4()
+            now = self._datetime.now(self._timezone.utc).isoformat()
+            row = {
+                "id": str(task_id),
+                "tenant_id": principal.tenant_id,
+                "user_id": principal.user_id,
+                "task_type": task_type,
+                "input": task_input,
+                "state": TaskStatus.PENDING.value,
+                "result": None,
+                "error": None,
+                "version": 0,
+                "attempt": 0,
+                "cancel_requested_at": None,
+                "created_at": now,
+                "updated_at": now,
+                "started_at": None,
+                "finished_at": None,
+            }
+            self._rows[(principal.tenant_id, principal.user_id, task_id)] = row
+            self.events.append(
+                {
+                    "task_id": str(task_id),
+                    "event_type": "TASK_CREATED",
+                    "from_state": None,
+                    "to_state": TaskStatus.PENDING.value,
+                    "task_version": 0,
+                }
+            )
+            return dict(row)
+
+    def get_task(self, principal: Principal, task_id: UUID) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._rows.get((principal.tenant_id, principal.user_id, task_id))
+            return dict(row) if row else None
+
+    def cancel_task(self, principal: Principal, task_id: UUID) -> dict[str, Any]:
+        with self._lock:
+            key = (principal.tenant_id, principal.user_id, task_id)
+            row = self._rows.get(key)
+            if row is None:
+                raise TaskNotFound
+
+            state = TaskStatus(row["state"])
+            if state in {TaskStatus.PENDING, TaskStatus.WAITING_APPROVAL}:
+                TaskStateMachine.assert_transition(state, TaskStatus.CANCELLED)
+                row["state"] = TaskStatus.CANCELLED.value
+                row["version"] += 1
+                row["updated_at"] = self._datetime.now(self._timezone.utc).isoformat()
+                row["finished_at"] = row["updated_at"]
+                event_type = "TASK_CANCELLED"
+                to_state = TaskStatus.CANCELLED.value
+            elif state is TaskStatus.RUNNING and row["cancel_requested_at"] is None:
+                row["cancel_requested_at"] = self._datetime.now(self._timezone.utc).isoformat()
+                row["version"] += 1
+                row["updated_at"] = row["cancel_requested_at"]
+                event_type = "CANCEL_REQUESTED"
+                to_state = TaskStatus.RUNNING.value
+            else:
+                return dict(row)
+
+            self.events.append(
+                {
+                    "task_id": str(task_id),
+                    "event_type": event_type,
+                    "from_state": state.value,
+                    "to_state": to_state,
+                    "task_version": row["version"],
+                }
+            )
+            return dict(row)
