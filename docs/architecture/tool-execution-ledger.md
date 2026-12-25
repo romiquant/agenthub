@@ -92,7 +92,7 @@ A checkpoint and ledger entry must be read together by the resumed executor. A c
 ## 6. Security and data minimization
 
 - The ledger stores request fingerprint, tool identity, idempotency metadata, and result/error JSON; it does not store raw request arguments by default.
-- Connector adapters must redact credentials and sensitive payload fields from result/error before persistence.
+- Connector adapters must redact credentials and sensitive payload fields from result/error before persistence. The current ledger also rejects common credential field names/patterns and caps each persisted result/error object at 1 MiB; this is defense in depth, not complete DLP.
 - All operations are guarded by the current Worker lease/fencing token.
 - Tenant/user identity is copied from the task row, never accepted from tool output or request JSON.
 - Retention and hard-delete policy must cover the ledger because results may contain sensitive business data.
