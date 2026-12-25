@@ -46,5 +46,6 @@ def create_memory_provider(settings: Settings) -> Mem0Provider:
             },
         },
         "history_db_path": settings.mem0_history_db_path,
+        "custom_instructions": settings.mem0_custom_instructions,
     }
     return Mem0Provider(Memory.from_config(config))
