@@ -310,3 +310,78 @@ def test_explicit_update_and_delete_of_fact_record_share_fact_lock():
     expected = (MemoryService._scope(owner), "profile.language")
     assert lock.acquired == [expected, expected, expected]
     assert memory_id not in provider.rows
+
+
+
+def test_runtime_recommendation_is_not_persisted_before_confirmation():
+    from app.memory.policy import MemoryConfirmationRequired
+
+    provider = FakeProvider()
+    service = MemoryService(provider)
+
+    with pytest.raises(MemoryConfirmationRequired):
+        service.add(
+            principal(),
+            [{"role": "user", "content": "The user might prefer Rust."}],
+        )
+
+    assert provider.calls == []
+    assert provider.rows == {}
+
+    added = service.add(
+        principal(),
+        [{"role": "user", "content": "The user prefers Rust."}],
+        write_intent="runtime_recommendation",
+        user_confirmed=True,
+        memory_type="semantic",
+    )
+    assert added["results"]
+    metadata = next(iter(provider.rows.values()))["metadata"]
+    assert metadata["agenthub_memory_type"] == "semantic"
+    assert metadata["agenthub_write_intent"] == "runtime_recommendation"
+    assert metadata["agenthub_user_confirmed"] is True
+
+
+@pytest.mark.parametrize(
+    "content,write_intent",
+    [
+        ("Use the staging cluster only for this task.", "task_local"),
+        ("api_key=sk-proj-123456789012345678901234", "explicit_user_request"),
+        ("password: correct-horse-battery-staple", "explicit_user_request"),
+    ],
+)
+def test_rejected_candidate_never_reaches_memory_provider(content, write_intent):
+    from app.memory.policy import MemoryWriteRejected
+
+    provider = FakeProvider()
+    service = MemoryService(provider)
+
+    with pytest.raises(MemoryWriteRejected):
+        service.add(
+            principal(),
+            [{"role": "user", "content": content}],
+            write_intent=write_intent,
+            user_confirmed=True,
+        )
+
+    assert provider.calls == []
+    assert provider.rows == {}
+
+
+def test_fact_upsert_policy_is_checked_before_lock_or_provider():
+    from app.memory.policy import MemoryConfirmationRequired
+
+    provider = FakeProvider()
+    lock = FakeFactLock()
+    service = MemoryService(provider, fact_lock=lock)
+
+    with pytest.raises(MemoryConfirmationRequired):
+        service.upsert_fact(
+            principal(),
+            "profile.language",
+            "The user may prefer Go.",
+            {"type": "conversation", "id": "conv-1"},
+        )
+
+    assert lock.acquired == []
+    assert provider.calls == []
