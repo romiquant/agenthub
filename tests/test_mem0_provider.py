@@ -29,6 +29,9 @@ class FakeMem0:
         self.calls.append(("delete", memory_id))
         return {"ok": True}
 
+    def close(self):
+        self.calls.append(("close",))
+
 
 def test_mem0_adapter_uses_oss_signatures():
     raw = FakeMem0()
@@ -41,6 +44,7 @@ def test_mem0_adapter_uses_oss_signatures():
     provider.get("memory-1")
     provider.update("memory-1", text="changed")
     provider.delete("memory-1")
+    provider.close()
 
     assert raw.calls[0] == ("add", messages, {"user_id": "scope"})
     assert raw.calls[1] == (
@@ -55,3 +59,4 @@ def test_mem0_adapter_uses_oss_signatures():
     assert raw.calls[3] == ("get", "memory-1")
     assert raw.calls[4] == ("update", {"memory_id": "memory-1", "text": "changed"})
     assert raw.calls[5] == ("delete", "memory-1")
+    assert raw.calls[6] == ("close",)
