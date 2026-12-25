@@ -78,3 +78,22 @@ A checkpoint does not make an external side effect exactly-once. If a tool call 
 - Cancellation is signaled to the handler and acknowledged as CANCELLED.
 - Lease loss prevents subsequent checkpoint/tool-ledger/result mutations.
 - Side-effecting handlers can only dispatch after an EXECUTE ledger decision.
+
+
+## 9. Implementation status
+
+Implemented in `app/runtime/runner.py`:
+- Explicit `TaskHandlerRegistry` allow-list.
+- Single-task `WorkerLoop.run_once()` and polling `run_forever()`.
+- Heartbeat thread with lease-loss and cooperative-cancellation signals.
+- `WorkerExecutionContext` wrappers for checkpoint and Tool Execution Ledger access.
+- Fenced success/failure/cancellation finalization.
+- Safe failure metadata (error class/code only; raw exception message is not persisted).
+
+Not implemented:
+- No production process entrypoint or Docker Compose Worker service.
+- No real Skill handler registered.
+- No Connector implementations or external reconciliation UI.
+- No automatic expired-task recovery.
+
+The WorkerLoop is currently an internal, test-covered component. It must not be deployed against real user tasks until a real handler is registered and its Connector operations use the Tool Execution Ledger.
