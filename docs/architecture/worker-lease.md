@@ -30,7 +30,7 @@ Within one database transaction:
 2. Lock only the selected row using FOR UPDATE SKIP LOCKED.
 3. Change state to RUNNING.
 4. Increment attempt, version, and fencing_token.
-5. Set lease_owner and lease_expires_at using PostgreSQL NOW().
+5. Set lease_owner and lease_expires_at using PostgreSQL clock_timestamp().
 6. Append TASK_CLAIMED to agent_task_events in the same transaction.
 7. Return the task and its fencing token.
 
@@ -48,7 +48,7 @@ The UPDATE succeeds only when:
 - task.state = RUNNING
 - lease_owner matches the caller
 - fencing_token matches exactly
-- lease_expires_at is still later than PostgreSQL NOW()
+- lease_expires_at is still later than PostgreSQL clock_timestamp()
 
 A heartbeat does not increment task.version and does not append an event. Heartbeats are liveness renewals, not logical state transitions. An expired lease cannot be resurrected by heartbeat.
 
@@ -102,7 +102,7 @@ Implemented:
 Not implemented yet:
 - A long-running Worker process/poll loop.
 - Reassignment/reclaim of expired RUNNING tasks.
-- Checkpoint serialization and restore.
+- Automatic checkpoint-based task restore.
 - Skill/Graph execution or connector side-effect idempotency.
 
 An expired task deliberately stays RUNNING until a checkpoint-aware recovery policy is implemented. The Worker is not permitted to revive an expired lease or finish with an expired token.
