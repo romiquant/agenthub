@@ -95,6 +95,7 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 - The Mem0 SDK is pinned because its OSS and hosted Platform APIs differ.
 - Mem0 OSS 2.2.1's default extraction path is ADD-only; automatic superseding of conflicting facts is not assumed. Use the explicit update endpoint for a known memory ID; automated fact conflict resolution remains a future AgentHub policy.
 - Source metadata is a caller-supplied reference, not cryptographic proof that the external source exists or was verified.
+- DELETE removes the active vector record so it disappears from Get/Search/List, but Mem0 OSS records a DELETE event with the previous text in its SQLite history store. This is not full physical erasure; a separate hard-delete workflow is required before claiming compliance-grade deletion.
 - Mem0 anonymous telemetry is disabled by default; set `MEM0_TELEMETRY=true` explicitly to opt in.
 - The service currently uses Mem0's synchronous SDK through synchronous FastAPI handlers.
 - PostgreSQL and Mem0 history use separate persistent stores. The first deployment targets a single API instance; SQLite history sharing across multiple API replicas is not claimed.
