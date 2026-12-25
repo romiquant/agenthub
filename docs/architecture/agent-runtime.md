@@ -172,3 +172,21 @@ Database details and stack traces are never returned to clients.
 3. Checkpoint persistence and LangGraph checkpointer integration.
 4. Recovery of expired RUNNING tasks from the latest checkpoint.
 5. Outbox/Kafka only when asynchronous dispatch is introduced and database-to-queue consistency must be guaranteed.
+
+
+## 9. Migration deployment
+
+Migration `002_agent_runtime.sql` is mounted into PostgreSQL's `docker-entrypoint-initdb.d` for a fresh Compose volume. PostgreSQL executes that directory only during first database initialization. For an existing persistent volume, apply it explicitly:
+
+```bash
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/002_agent_runtime.sql
+```
+
+The script uses `CREATE TABLE/INDEX IF NOT EXISTS`, so it can be re-applied safely for this initial schema. A versioned migration runner is a later improvement; this project does not currently maintain a migration ledger.
+
+## 10. Current implementation boundary
+
+The current implementation persists a task as PENDING, provides tenant/user-scoped reads, and supports cancellation. It does not start a Worker or execute a Skill. Consequently a submitted task remains PENDING until the Worker milestone is implemented. RUNNING cancellation only writes a cooperative cancellation marker; no Worker currently consumes it.
+
+The repository uses PostgreSQL row locking for cancel serialization and writes the state change plus task event in one transaction. Worker claim, execution state transitions, lease/fencing ownership and durable checkpoints are not yet implemented.
