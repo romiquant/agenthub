@@ -71,6 +71,8 @@ Memory 不能被当作任务执行状态数据库，Checkpoint 也不应作为�
 
 当前不混用 `Memory` 与 `AsyncMemory`。只有在后续压测确认同步线程池成为瓶颈时，才评估完整切换到 Mem0 `AsyncMemory`。服务进程退出时通过 Provider 的 `close()` 释放 Mem0 的 SQLite History Store 等资源。
 
+事实 Upsert 另使用 PostgreSQL transaction-scoped advisory lock。锁连接持有 `(scope, fact_key)` 锁，Mem0 通过自身连接池完成 Vector Store 写入；因此它提供同一 fact key 的跨请求写入串行化，但不是把 SQLite History 与 pgvector 写入合并为一个数据库事务。
+
 ## 3. 总体架构
 
 ```text
@@ -87,7 +89,10 @@ FastAPI API Layer
 MemoryService
   - Derive tenant-user scope
   - Enforce ownership on get/update/delete
+  - Deterministic fact-key upsert
   - Apply result limits
+        |
+        +--> PostgresFactLock (transaction-scoped advisory lock)
         |
         v
 MemoryProvider (Python Protocol)
@@ -181,6 +186,8 @@ Mem0 OSS 的 Get-by-ID 不提供过滤参数，因此必须先读取记录并校
 | Get | `memory.get(memory_id)` |
 | Update | `memory.update(memory_id=memory_id, text=text)` |
 | Delete | `memory.delete(memory_id)` |
+| Fact upsert create | `memory.add(messages, user_id=scope, metadata=..., infer=False)` | 只新增调用方指定的单条事实，不触发 LLM 抽取 |
+| Fact upsert update | `memory.update(memory_id=..., text=..., metadata=...)` | 仅更新同一 scope + fact_key 找到的唯一记录 |
 
 重要差异：
 - OSS 的 `search` / `get_all` 使用 `filters={"user_id": ...}`，不能传顶层 `user_id`。
@@ -295,10 +302,67 @@ source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来
 
 **删除语义限制：** Mem0 OSS 2.2.1 会从向量库移除当前记录，并在 SQLite History Store 中写入 `DELETE` 历史事件，其中包含删除前的记忆文本。因此这个接口保证记忆不再通过当前 Memory API 的 Get/Search/List 访问，但不等于从所有持久化介质彻底擦除。首版不提供 history 查询接口，因为 Mem0 History 记录没有可用于 API 租户授权的 user scope。彻底擦除和合规删除需要后续专门实现并测试。
 
-### 8.7 健康检查
+### 8.7 确定性事实 Upsert
+
+`PUT /api/v1/memories/facts/{fact_key}`
+
+请求：
+
+```json
+{
+  "text": "后端服务主要使用 Python。",
+  "source": {
+    "type": "conversation",
+    "id": "conversation-123",
+    "message_id": "message-456"
+  }
+}
+```
+
+`fact_key` 由调用方提供，长度 1–128，只允许小写字母、数字以及 `.`、`_`、`:`、`-`。例如：
+
+- `profile.backend_language`
+- `project.agenthub.database`
+- `service.kafka.consumer_group`
+
+Scope 仍由 JWT 中 tenant/user 派生。有效的唯一键是 `(tenant_id, user_id, fact_key)`，而不是全局 fact_key。
+
+执行流程：
+
+1. 从 Principal 派生 Mem0 scope。
+2. 通过 PostgreSQL transaction-scoped advisory lock 锁定 `(scope, fact_key)`。
+3. 用 Mem0 `get_all(filters={user_id: scope, agenthub_fact_key: fact_key}, top_k=2)` 查找活动记录。
+4. 如果没有记录，调用 `add(..., metadata=..., infer=False)` 直接创建一条事实，不调用 LLM 抽取。
+5. 如果恰好一条，调用 `update(memory_id, text=..., metadata=...)` 更新同一条记录。
+6. 将新的 source 去重后追加到 `agenthub_sources`，保留已有来源。
+7. 重新 Get 并验证 scope、fact_key 后返回当前记录。
+
+成功响应：
+
+```json
+{
+  "action": "updated",
+  "memory": {
+    "id": "mem-...",
+    "memory": "后端服务主要使用 Python。",
+    "user_id": "ah_...",
+    "metadata": {
+      "agenthub_fact_key": "profile.backend_language",
+      "agenthub_sources": [
+        {"type": "conversation", "id": "conversation-123"}
+      ]
+    }
+  }
+}
+```
+
+首次写入返回 `action=created`，后续同 key 更新返回 `action=updated`。如果查询发现两条或更多活动记录都带有相同 fact_key，返回 409，不随意选择其中一条。
+
+### 8.8 健康检查
 
 - `GET /health/live`：进程存活检查，不依赖外部服务。
-- `GET /health/ready`：检查关键依赖是否初始化并可访问。不能在依赖未检查时始终返回 ready。
+- `GET /health/ready`：检查 Mem0 实例可初始化、PostgreSQL 可访问且 pgvector extension 已安装。
+
 
 ## 9. 错误处理
 
@@ -308,6 +372,7 @@ source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来
 | 401 | Token 缺失、过期、签名错误或身份声明缺失 |
 | 404 | 记忆不存在或不属于当前用户 |
 | 422 | Pydantic 请求 Schema 校验失败 |
+| 409 | 同一 scope 下存在多个相同 fact_key 的活动记录，需人工修复数据 |
 | 502 | Mem0 / 模型 / 向量存储调用失败 |
 | 503 | 必需依赖不可用，服务暂时无法提供请求 |
 
@@ -321,6 +386,10 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 
 - JWT 缺失、签名错误、过期、缺少 tenant_id；
 - 相同 tenant/user 得到稳定 scope；
+- 相同 scope + fact_key 的重复 upsert 更新原记录而不是增加新记录；
+- 不同 scope 的相同 fact_key 创建独立记录；
+- 并发 upsert 对同一 scope + fact_key 只创建一条活动记录；
+- 同一 fact_key 的重复来源不重复追加；
 - 不同 tenant 的同名用户得到不同 scope；
 - Search/List 的 Mem0 调用包含正确 filters 和 top_k；
 - Add 的来源引用被写入 `agenthub_source` metadata；
@@ -399,13 +468,13 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 Memory Service 稳定后，再考虑以下增量：
 - Memory Source：扩展来源任务、会话和消息引用，并评估重复记忆的多来源关联；
 - Memory Policy：写入重要性、敏感信息过滤和用户授权策略；
-- Conflict Resolver：处理事实更新、过期和冲突；
+- Conflict Resolver：从自然语言识别实体/属性/时间并处理事实冲突；
 - Hard Delete：设计可验证的完整擦除流程，覆盖向量记录与 Mem0 历史内容；
 - Retrieval Builder：按 Token Budget 组织记忆上下文；
 - Memory Evaluation：Recall@K、Precision@K、更新准确率；
 - 与 Agent Runtime 的 Context Manager 集成。
 
-以上能力不作为当前 M1 的前置依赖。
+当前的 fact_key upsert 要求调用方先确定稳定 key；它不自动做自然语言实体解析。更复杂的 Conflict Resolver 不作为当前 M1 的前置依赖。
 
 ## 14. 参考资料
 
