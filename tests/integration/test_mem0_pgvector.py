@@ -46,11 +46,9 @@ def test_mem0_pgvector_add_search_get_update_delete():
         assert updated
 
         service.delete(principal, memory_id)
+        created_ids.clear()
         with pytest.raises(MemoryNotFound):
             service.get(principal, memory_id)
     finally:
         for memory_id in created_ids:
-            try:
-                service.delete(principal, memory_id)
-            except Exception:
-                pass
+            service.delete(principal, memory_id)
