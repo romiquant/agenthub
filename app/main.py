@@ -10,6 +10,7 @@ from app.config import get_settings
 from app.dependencies import get_memory_service
 from app.memory.lock import FactLockUnavailable
 from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
+from app.memory.policy import MemoryConfirmationRequired, MemoryWriteRejected
 from app.schemas import (
     MemoryAddRequest,
     MemoryFactUpsertRequest,
@@ -91,7 +92,18 @@ def add_memories(
     messages = [message.model_dump() for message in body.messages]
     try:
         source = body.source.model_dump(exclude_none=True) if body.source else None
-        return service.add(principal, messages, source=source)
+        return service.add(
+            principal,
+            messages,
+            source=source,
+            write_intent=body.write_intent,
+            user_confirmed=body.user_confirmed,
+            memory_type=body.memory_type,
+        )
+    except MemoryConfirmationRequired as exc:
+        return JSONResponse(status_code=202, content=exc.response())
+    except MemoryWriteRejected as exc:
+        raise HTTPException(status_code=422, detail=exc.reason) from None
     except Exception:
         logger.exception("memory add failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
@@ -136,7 +148,19 @@ def upsert_memory_fact(
 ):
     try:
         source = body.source.model_dump(exclude_none=True)
-        return service.upsert_fact(principal, fact_key, body.text, source)
+        return service.upsert_fact(
+            principal,
+            fact_key,
+            body.text,
+            source,
+            write_intent=body.write_intent,
+            user_confirmed=body.user_confirmed,
+            memory_type=body.memory_type,
+        )
+    except MemoryConfirmationRequired as exc:
+        return JSONResponse(status_code=202, content=exc.response())
+    except MemoryWriteRejected as exc:
+        raise HTTPException(status_code=422, detail=exc.reason) from None
     except MemoryConflict:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -178,6 +202,8 @@ def update_memory(
         return service.update(principal, memory_id, body.text)
     except MemoryNotFound:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found") from None
+    except MemoryWriteRejected as exc:
+        raise HTTPException(status_code=422, detail=exc.reason) from None
     except FactLockUnavailable:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
