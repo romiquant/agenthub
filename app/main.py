@@ -78,7 +78,8 @@ def add_memories(
 ):
     messages = [message.model_dump() for message in body.messages]
     try:
-        return service.add(principal, messages)
+        source = body.source.model_dump() if body.source else None
+        return service.add(principal, messages, source=source)
     except Exception:
         logger.exception("memory add failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
