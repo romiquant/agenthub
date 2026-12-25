@@ -1,0 +1,52 @@
+import os
+import uuid
+
+import pytest
+
+from app.auth import Principal
+from app.config import get_settings
+from app.memory.factory import create_memory_provider
+from app.memory.service import MemoryNotFound, MemoryService
+
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        os.getenv("RUN_MEM0_INTEGRATION") != "1",
+        reason="set RUN_MEM0_INTEGRATION=1 to run against PostgreSQL + Mem0 and a real LLM API",
+    ),
+]
+
+
+def test_mem0_pgvector_add_search_get_update_delete():
+    settings = get_settings()
+    service = MemoryService(create_memory_provider(settings))
+    principal = Principal(tenant_id="integration", user_id=f"pytest-{uuid.uuid4().hex}")
+    created_ids = []
+
+    try:
+        created = service.add(
+            principal,
+            [{"role": "user", "content": "For this integration test, my preferred editor is Vim."}],
+        )
+        created_ids.extend(item["id"] for item in created.get("results", []) if item.get("id"))
+        assert created_ids, f"Mem0 did not return an added memory: {created!r}"
+
+        memory_id = created_ids[0]
+        assert service.get(principal, memory_id)["user_id"] == service._scope(principal)
+
+        search = service.search(principal, "Which editor do I prefer?", 5)
+        assert any(item.get("id") == memory_id for item in search.get("results", []))
+
+        updated = service.update(principal, memory_id, "The preferred editor is now Neovim.")
+        assert updated
+
+        service.delete(principal, memory_id)
+        with pytest.raises(MemoryNotFound):
+            service.get(principal, memory_id)
+    finally:
+        for memory_id in created_ids:
+            try:
+                service.delete(principal, memory_id)
+            except Exception:
+                pass
