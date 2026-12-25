@@ -196,9 +196,13 @@ class PostgresTaskRepository:
         return self._serialize(row)
 
     @staticmethod
-    def _validate_lease_args(worker_id: str, lease_seconds: int) -> None:
+    def _validate_worker_id(worker_id: str) -> None:
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker_id must contain 1 to 128 characters")
+
+    @classmethod
+    def _validate_lease_args(cls, worker_id: str, lease_seconds: int) -> None:
+        cls._validate_worker_id(worker_id)
         if not 5 <= lease_seconds <= 3600:
             raise ValueError("lease_seconds must be between 5 and 3600")
 
@@ -294,7 +298,7 @@ class PostgresTaskRepository:
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        PostgresTaskRepository._validate_lease_args(worker_id, 5)
+        PostgresTaskRepository._validate_worker_id(worker_id)
         if fencing_token < 1:
             raise ValueError("fencing_token must be positive")
         if target_state not in {
