@@ -2,14 +2,19 @@ import logging
 from contextlib import asynccontextmanager
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
 from fastapi.responses import JSONResponse
 
 from app.auth import Principal, get_principal
 from app.config import get_settings
 from app.dependencies import get_memory_service
-from app.memory.service import MemoryNotFound, MemoryService
-from app.schemas import MemoryAddRequest, MemorySearchRequest, MemoryUpdateRequest
+from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
+from app.schemas import (
+    MemoryAddRequest,
+    MemoryFactUpsertRequest,
+    MemorySearchRequest,
+    MemoryUpdateRequest,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("agenthub.memory")
@@ -114,6 +119,30 @@ def list_memories(
         return service.get_all(principal, limit)
     except Exception:
         logger.exception("memory list failed")
+        raise HTTPException(status_code=502, detail="Memory provider failed") from None
+
+
+@app.put(f"{settings.api_prefix}/memories/facts/{{fact_key}}")
+def upsert_memory_fact(
+    body: MemoryFactUpsertRequest,
+    fact_key: str = Path(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[a-z0-9][a-z0-9._:-]*$",
+    ),
+    principal: Principal = Depends(get_principal),
+    service: MemoryService = Depends(get_memory_service),
+):
+    try:
+        source = body.source.model_dump()
+        return service.upsert_fact(principal, fact_key, body.text, source)
+    except MemoryConflict:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Multiple memories already use this fact key",
+        ) from None
+    except Exception:
+        logger.exception("memory fact upsert failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
 
 
