@@ -295,9 +295,38 @@ def test_tool_router_blocks_connector_dispatch_when_ledger_requires_reconciliati
                 tool_call_id="uncertain-call",
                 idempotency_key="uncertain-key",
                 allowed_tools={"github.get_repository"},
+                allowed_permissions={ToolPermission.READ},
                 worker_context=worker_context,
             )
         assert requests == []
         assert [call[0] for call in worker_context.calls] == ["begin"]
+    finally:
+        connector.close()
+
+
+
+def test_tool_router_requires_both_tool_name_and_permission_grants():
+    requests = []
+    connector = GitHubConnector(
+        allowed_repositories={"romiquant/agenthub"},
+        transport=httpx.MockTransport(lambda request: requests.append(request)),
+    )
+    registry = ConnectorRegistry()
+    connector.register(registry)
+    router = ToolRouter(registry)
+    worker_context = FakeWorkerExecutionContext()
+    try:
+        with pytest.raises(ToolPermissionDenied):
+            router.execute(
+                tool_name="github.get_repository",
+                arguments={"repository": "romiquant/agenthub"},
+                tool_call_id="permission-denied",
+                idempotency_key="permission-denied",
+                allowed_tools={"github.get_repository"},
+                allowed_permissions=set(),
+                worker_context=worker_context,
+            )
+        assert requests == []
+        assert worker_context.calls == []
     finally:
         connector.close()
