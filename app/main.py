@@ -134,7 +134,7 @@ def upsert_memory_fact(
     service: MemoryService = Depends(get_memory_service),
 ):
     try:
-        source = body.source.model_dump()
+        source = body.source.model_dump(exclude_none=True)
         return service.upsert_fact(principal, fact_key, body.text, source)
     except MemoryConflict:
         raise HTTPException(
