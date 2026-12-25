@@ -160,3 +160,19 @@ def test_add_persists_source_metadata_under_agenthub_namespace():
     assert provider.rows[memory_id]["metadata"] == {"agenthub_source": source}
     assert provider.calls[0][0] == "add"
     assert provider.calls[0][2] == {"agenthub_source": source}
+
+
+
+def test_deleted_memory_disappears_from_search_and_list():
+    provider = FakeProvider()
+    service = MemoryService(provider)
+    owner = principal()
+    created = service.add(owner, [{"role": "user", "content": "Retire this memory"}])
+    memory_id = created["results"][0]["id"]
+
+    service.delete(owner, memory_id)
+
+    assert service.search(owner, "Retire this memory", 10)["results"] == []
+    assert service.get_all(owner, 10)["results"] == []
+    with pytest.raises(MemoryNotFound):
+        service.get(owner, memory_id)
