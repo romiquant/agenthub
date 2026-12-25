@@ -194,7 +194,7 @@ The script uses `CREATE TABLE/INDEX IF NOT EXISTS`, so it can be re-applied safe
 
 ## 10. Current implementation boundary
 
-The current implementation persists a task as PENDING, provides tenant/user-scoped reads, and supports cancellation. The internal WorkerService can claim a pending task, heartbeat its lease, perform fenced terminal updates, and write/read durable checkpoints. There is not yet a long-running Worker loop or Skill executor, so tasks remain PENDING until a Worker explicitly claims them.
+The current implementation persists a task as PENDING, provides tenant/user-scoped reads, and supports cancellation. The internal WorkerService can claim a pending task, heartbeat its lease, perform fenced terminal updates, and write/read durable checkpoints. A synchronous WorkerLoop can poll tasks and invoke explicitly registered handlers, but no production Worker process is deployed and no real Skill handler is registered yet.
 
 Checkpoint rows are append-only and keyed by task/attempt/sequence. Checkpoint write and read require a live lease and matching fencing token. This does not yet authorize automatic replay after lease expiry: external tool side effects can have unknown outcomes and require a Tool Execution Ledger or downstream idempotency before replay.
 
@@ -245,3 +245,16 @@ The internal `ToolExecutionLedger` provides:
 A stable tool_call_id and idempotency_key must survive checkpoint restore and task retry. A downstream idempotency key is only useful when the remote provider explicitly guarantees its behavior. The ledger cannot turn a non-idempotent external API into an exactly-once API.
 
 The current implementation is the internal ledger/repository foundation. It does not yet dispatch Connector calls, resolve UNKNOWN results against external systems, or start a Worker process loop. See [Tool Execution Ledger Design](tool-execution-ledger.md).
+
+
+## 14. WorkerLoop
+
+`app/runtime/runner.py` implements a single-task-at-a-time WorkerLoop:
+- Claims one PENDING task using WorkerService.
+- Resolves task_type through a trusted TaskHandlerRegistry allow-list; task input cannot provide import paths.
+- Starts a heartbeat thread while the handler runs.
+- Exposes a lease-aware WorkerExecutionContext for cancellation checks, checkpoints, and Tool Execution Ledger calls.
+- Persists SUCCEEDED/FAILED/CANCELLED using the original fencing token; after lease loss it performs no further task mutation.
+- Polls PostgreSQL directly; no Kafka/Redis queue is introduced.
+
+The WorkerLoop is an internal execution component. It is not added as a Docker Compose process until an actual Skill handler is registered and Connector execution has been wired through the Tool Execution Ledger. See [Worker Process and Handler Contract](worker-process.md).
