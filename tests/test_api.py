@@ -4,15 +4,24 @@ from contextlib import contextmanager
 import jwt
 from fastapi.testclient import TestClient
 
+from app.auth import Principal
 from app.config import get_settings
 from app.dependencies import get_memory_service
 from app.main import app
+from app.memory.lock import FactLockUnavailable
 from app.memory.service import MemoryService
 
 
 class ApiFactLock:
     @contextmanager
     def hold(self, scope, fact_key):
+        yield
+
+
+class UnavailableApiFactLock:
+    @contextmanager
+    def hold(self, scope, fact_key):
+        raise FactLockUnavailable("lock connection unavailable")
         yield
 
 
@@ -229,5 +238,49 @@ def test_fact_upsert_api_validates_fact_key_and_source():
             json={"text": "Uses Python"},
         )
         assert missing_source.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+
+def test_fact_upsert_api_returns_409_for_duplicate_fact_keys():
+    provider = ApiFakeProvider()
+    scope = MemoryService._scope(Principal(tenant_id="acme", user_id="alice"))
+    for memory_id in ("duplicate-1", "duplicate-2"):
+        provider.rows[memory_id] = {
+            "id": memory_id,
+            "user_id": scope,
+            "memory": memory_id,
+            "metadata": {"agenthub_fact_key": "profile.language"},
+        }
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(
+        provider,
+        fact_lock=ApiFactLock(),
+    )
+    client = TestClient(app)
+    try:
+        response = client.put(
+            "/api/v1/memories/facts/profile.language",
+            headers={"Authorization": f"Bearer {token_for()}"},
+            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}},
+        )
+        assert response.status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_fact_upsert_api_returns_503_when_lock_is_unavailable():
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(
+        ApiFakeProvider(),
+        fact_lock=UnavailableApiFactLock(),
+    )
+    client = TestClient(app)
+    try:
+        response = client.put(
+            "/api/v1/memories/facts/profile.language",
+            headers={"Authorization": f"Bearer {token_for()}"},
+            json={"text": "Uses Python", "source": {"type": "manual", "id": "manual-1"}},
+        )
+        assert response.status_code == 503
     finally:
         app.dependency_overrides.clear()
