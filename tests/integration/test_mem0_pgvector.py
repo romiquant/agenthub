@@ -38,6 +38,7 @@ def test_mem0_pgvector_add_search_get_update_delete():
             principal,
             [{"role": "user", "content": "For this integration test, my preferred editor is Vim."}],
             source=source,
+            write_intent="explicit_user_request",
         )
         created_ids.extend(item["id"] for item in created.get("results", []) if item.get("id"))
         assert created_ids, f"Mem0 did not return an added memory: {created!r}"
@@ -89,7 +90,7 @@ def test_concurrent_fact_upserts_create_only_one_memory():
     source_b = {"type": "task", "id": f"task-{uuid.uuid4().hex}"}
 
     def write(text, source):
-        return service.upsert_fact(principal, fact_key, text, source)
+        return service.upsert_fact(principal, fact_key, text, source, write_intent="explicit_user_request")
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
