@@ -1,0 +1,87 @@
+from uuid import UUID
+from typing import Any
+
+from app.runtime.repository import (
+    CancellationRequested,
+    WorkerRepository,
+)
+from app.runtime.state import TaskStatus
+
+
+class WorkerService:
+    """Internal Worker API; this service is not exposed as a user HTTP endpoint."""
+
+    def __init__(self, repository: WorkerRepository, lease_seconds: int = 30):
+        if not 5 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 5 and 3600")
+        self._repository = repository
+        self._lease_seconds = lease_seconds
+
+    @staticmethod
+    def _validate_worker_id(worker_id: str) -> None:
+        if not worker_id or len(worker_id) > 128:
+            raise ValueError("worker_id must contain 1 to 128 characters")
+
+    def claim_next(self, worker_id: str) -> dict[str, Any] | None:
+        self._validate_worker_id(worker_id)
+        return self._repository.claim_next(worker_id, self._lease_seconds)
+
+    def heartbeat(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any]:
+        self._validate_worker_id(worker_id)
+        return self._repository.heartbeat(
+            task_id,
+            worker_id,
+            fencing_token,
+            self._lease_seconds,
+        )
+
+    def succeed(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self._validate_worker_id(worker_id)
+        return self._repository.finish_task(
+            task_id,
+            worker_id,
+            fencing_token,
+            TaskStatus.SUCCEEDED,
+            result=result,
+        )
+
+    def fail(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        error: dict[str, Any],
+    ) -> dict[str, Any]:
+        self._validate_worker_id(worker_id)
+        return self._repository.finish_task(
+            task_id,
+            worker_id,
+            fencing_token,
+            TaskStatus.FAILED,
+            error=error,
+        )
+
+    def acknowledge_cancellation(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any]:
+        self._validate_worker_id(worker_id)
+        return self._repository.finish_task(
+            task_id,
+            worker_id,
+            fencing_token,
+            TaskStatus.CANCELLED,
+        )
