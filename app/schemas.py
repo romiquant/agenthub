@@ -1,19 +1,23 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
-class Message(BaseModel):
+class StrictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Message(StrictRequest):
     role: str = Field(min_length=1, max_length=32)
     content: str = Field(min_length=1, max_length=20000)
 
 
-class MemoryAddRequest(BaseModel):
+class MemoryAddRequest(StrictRequest):
     messages: list[Message] = Field(min_length=1, max_length=100)
 
 
-class MemorySearchRequest(BaseModel):
+class MemorySearchRequest(StrictRequest):
     query: str = Field(min_length=1, max_length=4000)
     limit: int = Field(default=5, ge=1, le=50)
 
 
-class MemoryUpdateRequest(BaseModel):
-    data: str = Field(min_length=1, max_length=20000)
+class MemoryUpdateRequest(StrictRequest):
+    text: str = Field(min_length=1, max_length=20000)
