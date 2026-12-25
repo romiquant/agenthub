@@ -231,7 +231,7 @@ class PostgresTaskRepository:
                         version = version + 1,
                         fencing_token = fencing_token + 1,
                         lease_owner = %s,
-                        lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                        lease_expires_at = clock_timestamp() + (%s * INTERVAL '1 second'),
                         started_at = COALESCE(started_at, NOW()),
                         updated_at = NOW()
                     WHERE id = %s AND state = 'PENDING' AND version = %s
@@ -276,7 +276,7 @@ class PostgresTaskRepository:
                   AND state = 'RUNNING'
                   AND lease_owner = %s
                   AND fencing_token = %s
-                  AND lease_expires_at > NOW()
+                  AND lease_expires_at > clock_timestamp()
                 RETURNING *
                 """,
                 (lease_seconds, task_id, worker_id, fencing_token),
@@ -308,7 +308,7 @@ class PostgresTaskRepository:
             with connection.transaction():
                 current = connection.execute(
                     """
-                    SELECT *, lease_expires_at > NOW() AS lease_is_valid
+                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
                     FROM agent_tasks
                     WHERE id = %s
                     FOR UPDATE
