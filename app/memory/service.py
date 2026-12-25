@@ -108,11 +108,13 @@ class MemoryService:
         sources: list[dict[str, Any]] = []
         existing_sources = existing_metadata.get("agenthub_sources")
         if isinstance(existing_sources, list):
-            sources.extend(item for item in existing_sources if isinstance(item, dict))
+            for item in existing_sources:
+                if isinstance(item, dict) and item not in sources:
+                    sources.append(item)
 
         # Preserve the original single-source field written by the initial API.
         legacy_source = existing_metadata.get("agenthub_source")
-        if isinstance(legacy_source, dict):
+        if isinstance(legacy_source, dict) and legacy_source not in sources:
             sources.append(legacy_source)
 
         if source not in sources:
