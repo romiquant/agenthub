@@ -35,6 +35,10 @@ def test_mem0_pgvector_add_search_get_update_delete():
         memory_id = created_ids[0]
         assert service.get(principal, memory_id)["user_id"] == service._scope(principal)
 
+        other_tenant = Principal(tenant_id="another-tenant", user_id=principal.user_id)
+        with pytest.raises(MemoryNotFound):
+            service.get(other_tenant, memory_id)
+
         search = service.search(principal, "Which editor do I prefer?", 5)
         assert any(item.get("id") == memory_id for item in search.get("results", []))
 
