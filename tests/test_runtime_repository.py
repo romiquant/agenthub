@@ -46,6 +46,31 @@ def create_runtime_schema():
             connection.execute(migration.read_text(encoding="utf-8"), prepare=False)
 
 
+@pytest.fixture(autouse=True)
+def cleanup_runtime_test_tasks():
+    settings = get_settings()
+    connection_info = {
+        "host": settings.postgres_host,
+        "port": settings.postgres_port,
+        "dbname": settings.postgres_db,
+        "user": settings.postgres_user,
+        "password": settings.postgres_password,
+        "connect_timeout": 5,
+    }
+
+    def cleanup():
+        with psycopg.connect(**connection_info) as connection:
+            connection.execute(
+                "DELETE FROM agent_tasks WHERE tenant_id LIKE 'runtime-%'"
+            )
+
+    cleanup()
+    try:
+        yield
+    finally:
+        cleanup()
+
+
 def _event_count(task_id: str) -> int:
     settings = get_settings()
     with psycopg.connect(
