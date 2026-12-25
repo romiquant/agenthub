@@ -9,9 +9,9 @@
 
 ## 1. Purpose and scope
 
-Agent Runtime owns the lifecycle of work submitted to AgentHub. A task is a durable unit of execution that survives an HTTP request and can later be claimed by a Worker.
+Agent Runtime owns the lifecycle of work submitted to AgentHub. A task is a durable unit of execution that survives an HTTP request and can be claimed by a Worker.
 
-This milestone creates the durable task record, state machine, event history, and user-scoped task APIs. It does not execute a Skill or call an LLM yet.
+The current implementation includes the durable task record/state machine, user-scoped task API, internal Worker lease primitives, and append-only checkpoints. It does not yet run a long-lived Worker process, execute Skills, call an LLM, or automatically recover an expired task.
 
 ### In scope
 - Submit a task and return a durable task ID.
@@ -22,8 +22,9 @@ This milestone creates the durable task record, state machine, event history, an
 - Use optimistic version checks to prevent stale updates.
 
 ### Out of scope
-- LangGraph graph execution and checkpoint integration.
-- Worker polling, task claiming, leases, heartbeat, fencing tokens.
+- LangGraph graph execution and LangGraph checkpointer integration.
+- Long-running Worker polling/process management and Skill execution.
+- Automatic reassignment/recovery of expired RUNNING tasks.
 - Kafka/Redis scheduling or an Outbox.
 - Human approval workflow execution.
 - Model Gateway, Skill Engine, Connector Runtime.
@@ -48,7 +49,7 @@ Task input, intermediate execution state, tool outputs, and checkpoints must not
 
 States:
 - PENDING: accepted and waiting for a Worker.
-- RUNNING: currently owned by a Worker (claiming/leases arrive in a later milestone).
+- RUNNING: currently owned by a Worker lease; every Worker write is fenced by owner and token.
 - WAITING_APPROVAL: paused for a human decision.
 - SUCCEEDED: completed successfully.
 - FAILED: execution ended with an error.
@@ -143,7 +144,7 @@ POST /api/v1/tasks/{task_id}/cancel
 - Every logical state change and its event insertion occur in the same transaction; heartbeats renew the lease but do not increment task.version or append events.
 - Tenant/user scope is included in every task read/update query.
 
-This milestone does not yet claim distributed execution or recovery. Version checks provide optimistic concurrency for the API/state machine; Worker leases and fencing tokens are separate follow-up mechanisms.
+Task state transitions and Worker lease operations are coordinated through PostgreSQL. Leases/fencing prevent stale Workers from mutating AgentHub task state; they do not guarantee exactly-once external side effects or implement automatic crash recovery.
 
 ## 6. Error semantics
 
