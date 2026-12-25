@@ -6,7 +6,6 @@ import pytest
 from app.auth import Principal
 from app.runtime.repository import InMemoryTaskRepository, LeaseLost
 from app.runtime.runner import (
-    TaskCancellationRequested,
     TaskHandlerRegistry,
     WorkerLoop,
 )
