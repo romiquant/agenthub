@@ -59,11 +59,25 @@ def test_factory_accepts_custom_memory_extraction_policy(tmp_path, monkeypatch):
     settings = Settings(
         openai_api_key="test-key",
         mem0_history_db_path=str(tmp_path / "history.db"),
-        mem0_custom_instructions="Store only explicitly approved project facts.",
+        mem0_custom_instructions="Store only explicitly approved long-term facts.",
     )
 
     factory.create_memory_provider(settings)
 
     assert FakeMemory.received_config["custom_instructions"] == (
-        "Store only explicitly approved project facts."
+        "Store only explicitly approved long-term facts."
     )
+
+
+def test_factory_uses_default_policy_when_compose_passes_empty_value(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEM0_TELEMETRY", raising=False)
+    monkeypatch.setitem(sys.modules, "mem0", SimpleNamespace(Memory=FakeMemory))
+    settings = Settings(
+        openai_api_key="test-key",
+        mem0_history_db_path=str(tmp_path / "history.db"),
+        mem0_custom_instructions="",
+    )
+
+    factory.create_memory_provider(settings)
+
+    assert FakeMemory.received_config["custom_instructions"] == DEFAULT_MEM0_CUSTOM_INSTRUCTIONS
