@@ -19,6 +19,7 @@ class Settings(BaseSettings):
 
     openai_api_key: str | None = Field(default=None, repr=False)
     mem0_llm_model: str = "gpt-5-mini"
+    mem0_telemetry: bool = False
     embedding_model: str = "text-embedding-3-small"
     embedding_dims: int = 1536
     mem0_collection: str = "agenthub_memories"
