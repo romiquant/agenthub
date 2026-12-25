@@ -1,12 +1,16 @@
+import os
 from pathlib import Path
-
-from mem0 import Memory
 
 from app.config import Settings
 from app.memory.provider import Mem0Provider
 
 
 def create_memory_provider(settings: Settings) -> Mem0Provider:
+    # The Mem0 package reads this variable at import time. Settings also reads
+    # .env, so set the resolved value before importing the SDK.
+    os.environ.setdefault("MEM0_TELEMETRY", str(settings.mem0_telemetry).lower())
+    from mem0 import Memory
+
     if not settings.openai_api_key:
         raise RuntimeError("OPENAI_API_KEY is required to initialize the Mem0 LLM and embedder")
 
