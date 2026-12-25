@@ -17,7 +17,7 @@ AgentHub 是一个可扩展 Agent 平台，Connectors 负责接入外部系统�
 ### 1.1 本阶段目标
 
 1. 提供新增、语义检索、列表、单条读取、更新、删除 API。
-2. 使用 Mem0 OSS 提供记忆抽取、语义检索和记忆更新能力。
+2. 使用 Mem0 OSS 提供记忆抽取、语义检索，以及显式单条记忆更新/删除能力。
 3. 使用 PostgreSQL + pgvector 保存向量记忆。
 4. 在 API 服务端完成身份认证和租户/用户隔离。
 5. 通过 Provider 接口隔离 Mem0 SDK。
@@ -38,9 +38,12 @@ AgentHub 是一个可扩展 Agent 平台，Connectors 负责接入外部系统�
 
 Mem0 OSS 负责：
 - 从输入消息中抽取候选记忆；
-- 判断新增或更新已有记忆；
+- 对抽取结果去重并新增记忆（mem0ai 2.2.1 的默认抽取流程是 ADD-only）；
 - 生成 Embedding 并执行向量检索；
+- 提供显式单条记忆读取、更新和删除接口；
 - 管理记忆记录及变化历史。
+
+**重要边界：不能依赖 Mem0 2.2.1 的默认 Add 流程自动把旧事实替换为新事实。** 例如用户先说“使用 Go”，后改为“使用 Python”，ADD-only 抽取不等同于可靠的事实 supersede。当前版本通过明确的 memory_id 执行单条更新；自动事实冲突识别、实体/属性匹配和旧事实失效策略属于 AgentHub 后续 Memory Policy / Conflict Resolver。
 
 AgentHub 负责：
 - API、认证和身份上下文；
@@ -233,11 +236,19 @@ Mem0 OSS 使用 SQLite 保存记忆变化历史。配置 `history_db_path` 指�
   "messages": [
     {"role": "user", "content": "后端服务主要使用 Python。"},
     {"role": "assistant", "content": "了解，后续建议会优先考虑 Python。"}
-  ]
+  ],
+  "source": {
+    "type": "conversation",
+    "id": "conversation-123",
+    "message_id": "message-456",
+    "skill_id": "code-analysis"
+  }
 }
 ```
 
-服务端从 JWT 推导 scope，再调用 Mem0 Add。请求不接收 `user_id` 或 `tenant_id` 作为路由参数。
+服务端从 JWT 推导 scope，再调用 Mem0 Add。请求不接收 `user_id` 或 `tenant_id` 作为路由参数。可选 source 被校验后放入 Mem0 metadata 的 `agenthub_source` 字段，随记忆保存在向量记录 payload 中。
+
+source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来源系统里的原始记录。可省略 source。Mem0 对本次请求抽取出的记忆会携带这份来源 metadata；若抽取流程判定内容重复而没有创建新记录，则不会生成新的 memory/source 关联。
 
 ### 8.2 语义检索
 
@@ -273,7 +284,7 @@ Mem0 OSS 使用 SQLite 保存记忆变化历史。配置 `history_db_path` 指�
 {"text": "后端服务主要使用 Go。"}
 ```
 
-先执行 Get 和所有权校验，再调用 Mem0 Update。更新操作只允许修改记忆正文，不允许修改身份字段。
+先执行 Get 和所有权校验，再调用 Mem0 Update。更新操作只允许修改记忆正文，不允许修改身份字段。Mem0 会保留现有 payload metadata，因此已有 `agenthub_source` 来源引用随正文更新保留。此接口是显式的单条覆盖更新，不是自动冲突解决。
 
 ### 8.6 删除
 
@@ -309,6 +320,8 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 - 相同 tenant/user 得到稳定 scope；
 - 不同 tenant 的同名用户得到不同 scope；
 - Search/List 的 Mem0 调用包含正确 filters 和 top_k；
+- Add 的来源引用被写入 `agenthub_source` metadata；
+- Update 保留已存在的来源 metadata；
 - Update/Delete 在执行副作用前完成归属校验；
 - 跨租户 ID 与不存在 ID 对外表现一致；
 - Provider 异常被映射为稳定 HTTP 错误。
@@ -381,7 +394,7 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 ## 13. 后续演进
 
 Memory Service 稳定后，再考虑以下增量：
-- Memory Source：保存来源任务、会话和消息引用；
+- Memory Source：扩展来源任务、会话和消息引用，并评估重复记忆的多来源关联；
 - Memory Policy：写入重要性、敏感信息过滤和用户授权策略；
 - Conflict Resolver：处理事实更新、过期和冲突；
 - Retrieval Builder：按 Token Budget 组织记忆上下文；
@@ -393,6 +406,7 @@ Memory Service 稳定后，再考虑以下增量：
 ## 14. 参考资料
 
 - Mem0 OSS Python SDK Reference：<https://github.com/mem0ai/mem0/blob/main/skills/mem0/client/python.md>
+- Mem0 OSS Python SDK Reference（Add metadata、Search filters、Get/Update/Delete）：<https://github.com/mem0ai/mem0/blob/main/skills/mem0/client/python.md>
 - Mem0 OSS Quickstart：<https://github.com/mem0ai/mem0/blob/main/docs/open-source/python-quickstart.mdx>
 - Mem0 OSS Configuration：<https://github.com/mem0ai/mem0/blob/main/docs/open-source/configuration.mdx>
 - Mem0 pgvector Configuration：<https://github.com/mem0ai/mem0/blob/main/docs/components/vectordbs/dbs/pgvector.mdx>
