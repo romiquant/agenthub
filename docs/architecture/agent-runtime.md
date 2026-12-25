@@ -190,3 +190,22 @@ The script uses `CREATE TABLE/INDEX IF NOT EXISTS`, so it can be re-applied safe
 The current implementation persists a task as PENDING, provides tenant/user-scoped reads, and supports cancellation. It does not start a Worker or execute a Skill. Consequently a submitted task remains PENDING until the Worker milestone is implemented. RUNNING cancellation only writes a cooperative cancellation marker; no Worker currently consumes it.
 
 The repository uses PostgreSQL row locking for cancel serialization and writes the state change plus task event in one transaction. Worker claim, execution state transitions, lease/fencing ownership and durable checkpoints are not yet implemented.
+
+
+## 11. Worker lease implementation
+
+The internal `WorkerService` and PostgreSQL repository implement the first lease primitives:
+- `claim_next(worker_id, lease_seconds)`: select one PENDING task using `FOR UPDATE SKIP LOCKED`, transition it to RUNNING, increment attempt/version/fencing_token, set lease owner/expiry, and append TASK_CLAIMED atomically.
+- `heartbeat(task_id, worker_id, fencing_token, lease_seconds)`: renew only when the task is RUNNING, the worker and token match, and the prior lease is still valid. A heartbeat does not increment task version.
+- `succeed`, `fail`, `acknowledge_cancellation`: perform terminal updates only when the current lease owner/token match and the lease has not expired. State update, lease release, result/error persistence, and event append share one transaction.
+
+The public Task API removes lease owner, expiry, and fencing token fields from its responses. WorkerService is an internal Python interface; it is not exposed as an unauthenticated HTTP endpoint.
+
+The database migration `003_worker_lease.sql` adds `lease_owner`, `lease_expires_at`, and monotonic `fencing_token` fields. For existing volumes, apply it after migration 002:
+
+```bash
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/003_worker_lease.sql
+```
+
+Expired RUNNING tasks are not yet automatically reassigned. Lease expiry causes heartbeat/completion to fail closed, but a checkpoint-aware reclaimer is required before safely restarting work. A fencing token protects AgentHub's task record; it does not make an arbitrary Connector side effect exactly-once. External writes still need idempotency keys or downstream fencing support.
