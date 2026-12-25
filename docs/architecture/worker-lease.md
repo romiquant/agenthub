@@ -10,7 +10,7 @@
 
 Add the database-side primitives required for multiple Workers to safely claim tasks and report progress. PostgreSQL remains the source of truth. A Worker never receives authority merely because it knows a task ID; every mutation must prove current lease ownership.
 
-This increment implements pending-task claim, lease heartbeat, and fenced terminal completion. It does not yet implement a process loop, checkpoint-based recovery, or automatic reclaim of expired RUNNING tasks.
+This increment implements pending-task claim, lease heartbeat, fenced terminal completion, and lease-guarded checkpoint persistence/read. It does not yet implement a process loop, checkpoint-based recovery, or automatic reclaim of expired RUNNING tasks.
 
 ## 2. Task lease fields
 
@@ -106,3 +106,10 @@ Not implemented yet:
 - Skill/Graph execution or connector side-effect idempotency.
 
 An expired task deliberately stays RUNNING until a checkpoint-aware recovery policy is implemented. The Worker is not permitted to revive an expired lease or finish with an expired token.
+
+
+## 10. Checkpoint interaction
+
+A Worker may persist and read execution snapshots while holding its current lease. The checkpoint repository revalidates RUNNING state, owner, fencing token, and wall-clock lease validity at the database write/read boundary. Checkpoints are append-only and monotonically sequenced within an attempt.
+
+The checkpoint contract is documented in [Task Checkpoint Design](task-checkpoints.md). Persisting a checkpoint does not authorize expired-lease reassignment. A Tool Execution Ledger and explicit treatment of UNKNOWN external side-effect outcomes are required before automatic replay.
