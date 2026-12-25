@@ -50,7 +50,7 @@ AgentHub 负责：
 - tenant/user 作用域的计算与强制校验；
 - 请求校验、错误映射、日志和限额；
 - Mem0 SDK 适配；
-- 未来增加记忆写入策略、来源追踪和质量评估。
+- 当前保存调用方提供的来源引用 metadata；后续增加记忆写入策略、事实冲突处理和质量评估。
 
 客户端不能自行指定 Mem0 的 `user_id`，也不能通过请求体覆盖 tenant/user 身份。
 
@@ -119,7 +119,7 @@ API 和业务 Service 不得直接 import 或操作 Mem0 SDK 对象。
 | Runtime | Python 3.12 | 服务端语言 |
 | HTTP API | FastAPI + Pydantic | REST API 与参数校验 |
 | Authentication | PyJWT | 校验 Bearer JWT |
-| Memory Engine | mem0ai 2.2.1 OSS | 记忆抽取、更新与检索 |
+| Memory Engine | mem0ai 2.2.1 OSS | 事实抽取/去重新增、语义检索、单条记忆 CRUD |
 | Vector Store | PostgreSQL 16 + pgvector | 记忆向量持久化和相似度检索 |
 | History Store | SQLite（Mem0 内部使用） | 保存记忆变化历史 |
 | Deployment | Docker Compose | 本地依赖编排 |
@@ -175,7 +175,7 @@ Mem0 OSS 的 Get-by-ID 不提供过滤参数，因此必须先读取记录并校
 
 | AgentHub 操作 | Mem0 OSS 2.2.1 调用 |
 |---|---|
-| Add | `memory.add(messages, user_id=scope)` |
+| Add | `memory.add(messages, user_id=scope, metadata={"agenthub_source": source})` |
 | Search | `memory.search(query, filters={"user_id": scope}, top_k=limit)` |
 | List | `memory.get_all(filters={"user_id": scope}, top_k=limit)` |
 | Get | `memory.get(memory_id)` |
@@ -194,9 +194,10 @@ Mem0 OSS 的 Get-by-ID 不提供过滤参数，因此必须先读取记录并校
 ### 7.1 LLM 与 Embedding
 
 默认配置：
-- Memory extraction / update LLM：OpenAI `gpt-5-mini`；
+- Memory extraction LLM：OpenAI `gpt-5-mini`；
 - Embedding：OpenAI `text-embedding-3-small`；
-- Embedding dimensions：1536。
+- Embedding dimensions：1536；
+- Mem0 anonymous telemetry：默认关闭（`MEM0_TELEMETRY=false`）。
 
 API Key 通过环境变量注入，不能写入仓库或日志。模型名称和维度必须配置化。
 
@@ -379,7 +380,7 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 
 ### Step 4 — 自动化验证
 - Fake Provider 单元测试；
-- API 测试；
+- API 测试（含来源 metadata 持久化与非法来源字段拒绝）；
 - Mem0 + pgvector 集成测试；
 - Docker Compose 启动检查。
 
