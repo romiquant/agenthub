@@ -18,9 +18,11 @@ The current development milestone is the long-term Memory Service:
 - Internal Worker primitives: atomic pending-task claim, heartbeat, fencing-token-guarded completion/cancellation, append-only task checkpoints, and a single-task WorkerLoop with explicit handler registry.
 - Checkpoints are bound to the current Worker lease, sequence-numbered per attempt, JSON-validated, limited to 1 MiB, and screened for common credential patterns.
 - Tool Execution Ledger records a logical tool call before dispatch, deduplicates by stable tool_call_id/idempotency key, caches successful outcomes, and blocks automatic re-execution when the outcome is UNKNOWN. Persisted result/error objects are size-limited and screened for common credential fields/patterns.
+- Connector Runtime provides typed Tool definitions, explicit registration, Skill tool-name and READ/WRITE/ADMIN permission checks, Pydantic argument validation, and Tool Ledger-controlled dispatch.
+- Initial GitHub Connector is read-only (`github.get_repository`, `github.get_file`), fixed to api.github.com, restricted by a server-side repository allow-list, bounded by timeout/response size, and does not expose raw HTTP or write operations.
 - Unit, API, adapter-contract, PostgreSQL lock/task repository, and opt-in Mem0 integration tests.
 
-The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md). Worker ownership, lease renewal, and fencing are specified in [Worker Lease and Fencing](docs/architecture/worker-lease.md); checkpoint storage and its recovery boundary are in [Task Checkpoint Design](docs/architecture/task-checkpoints.md); external side-effect tracking is specified in [Tool Execution Ledger](docs/architecture/tool-execution-ledger.md). The Worker polling/handler contract is described in [Worker Process](docs/architecture/worker-process.md).
+The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md). Worker ownership, lease renewal, and fencing are specified in [Worker Lease and Fencing](docs/architecture/worker-lease.md); checkpoint storage and its recovery boundary are in [Task Checkpoint Design](docs/architecture/task-checkpoints.md); external side-effect tracking is specified in [Tool Execution Ledger](docs/architecture/tool-execution-ledger.md). The Worker polling/handler contract is described in [Worker Process](docs/architecture/worker-process.md). Connector registration, authorization, Tool routing, and GitHub read-only access are described in [Connector Runtime](docs/architecture/connector-runtime.md).
 
 ### Architecture
 
@@ -39,7 +41,7 @@ Mem0 is the memory engine, not the authorization boundary. AgentHub derives the 
 
 ## Run locally
 
-Requirements: Python 3.12+, Docker Compose, and an OpenAI API key for the Mem0 LLM and embedding model.
+Requirements: Python 3.12+, Docker Compose, and an OpenAI API key for the Mem0 LLM and embedding model. To enable GitHub read-only tools, configure `GITHUB_ALLOWED_REPOSITORIES` (comma-separated `owner/repo` values); `GITHUB_TOKEN` is optional for public repositories and should be supplied through `.env` for authenticated API access.
 
 ```bash
 cp .env.example .env
@@ -141,4 +143,4 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 2. Register the first real Skill handler and connect its Connector calls through the Tool Execution Ledger.
 3. Package/deploy the WorkerLoop process and add external reconciliation for UNKNOWN outcomes before checkpoint-aware recovery.
 4. Add memory retrieval context budgeting and stronger provenance/deletion policy.
-5. Add Connectors and Skills, beginning with GitHub code analysis.
+5. Register the first Code Analysis Skill handler and route its GitHub reads through Connector Runtime.
