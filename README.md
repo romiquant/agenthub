@@ -9,6 +9,8 @@ AgentHub connects external systems through **Connectors**, packages professional
 The current development milestone is the long-term Memory Service:
 - FastAPI API for add, semantic search, list, get, update, and delete.
 - Mem0 OSS 2.2.1 adapter behind a provider protocol.
+- Optional source references stored in Mem0 metadata (`conversation`, `task`, `connector`, or `manual`).
+- Mem0 anonymous telemetry disabled by default.
 - JWT-derived tenant/user scope; clients cannot choose their own memory namespace.
 - PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
 - Unit, API, adapter-contract, and opt-in integration tests.
@@ -57,7 +59,7 @@ Example request:
 curl -X POST http://localhost:8000/api/v1/memories \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"I prefer Python for backend services."}]}'
+  -d '{"messages":[{"role":"user","content":"I prefer Python for backend services."}],"source":{"type":"conversation","id":"conversation-123","message_id":"message-456"}}'
 ```
 
 API endpoints:
@@ -91,6 +93,9 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 - Do not commit `.env`, API keys, database passwords, or real user data.
 - Tenant/user identity comes from verified JWT claims. Never accept client-supplied identity as the memory scope.
 - The Mem0 SDK is pinned because its OSS and hosted Platform APIs differ.
+- Mem0 OSS 2.2.1's default extraction path is ADD-only; automatic superseding of conflicting facts is not assumed. Use the explicit update endpoint for a known memory ID; automated fact conflict resolution remains a future AgentHub policy.
+- Source metadata is a caller-supplied reference, not cryptographic proof that the external source exists or was verified.
+- Mem0 anonymous telemetry is disabled by default; set `MEM0_TELEMETRY=true` explicitly to opt in.
 - The service currently uses Mem0's synchronous SDK through synchronous FastAPI handlers.
 - PostgreSQL and Mem0 history use separate persistent stores. The first deployment targets a single API instance; SQLite history sharing across multiple API replicas is not claimed.
 - The integration test requires PostgreSQL + pgvector and a valid model API key.
