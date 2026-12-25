@@ -75,7 +75,7 @@ The payload is a JSON object. It should include:
 
 The payload must be JSON serializable and limited to 1 MiB in this version. The executor owns its payload schema and increments schema_version when it changes.
 
-Do not persist API keys, passwords, bearer tokens, private keys, or unredacted credentials in checkpoints. Tool outputs may contain sensitive business data and must follow task data-retention and access controls.
+Do not persist API keys, passwords, bearer tokens, private keys, or unredacted credentials in checkpoints. The implementation rejects known credential field names and common credential patterns before persistence; this is defense in depth, not complete DLP. Prefer references to a credential vault. Tool outputs may contain sensitive business data and must follow task data-retention and access controls.
 
 ## 6. Important recovery limitation
 
@@ -100,5 +100,5 @@ The first implementation stores a generic JSON checkpoint payload behind the Run
 - Repeated writes append monotonically increasing sequences within one attempt.
 - Latest checkpoint returns the greatest attempt/sequence.
 - Expired or stale Workers cannot read or write checkpoints.
-- Invalid/oversized/non-JSON payloads are rejected before database writes.
+- Invalid/oversized/non-JSON payloads and known credential-like data are rejected before database writes.
 - Checkpoint rows remain after task completion for audit/recovery until retention cleanup.
