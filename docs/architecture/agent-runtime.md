@@ -186,6 +186,8 @@ docker compose exec -T postgres psql -U agenthub -d agenthub \
   < migrations/003_worker_lease.sql
 docker compose exec -T postgres psql -U agenthub -d agenthub \
   < migrations/004_task_checkpoints.sql
+docker compose exec -T postgres psql -U agenthub -d agenthub \
+  < migrations/005_tool_execution_ledger.sql
 ```
 
 The script uses `CREATE TABLE/INDEX IF NOT EXISTS`, so it can be re-applied safely for this initial schema. A versioned migration runner is a later improvement; this project does not currently maintain a migration ledger.
@@ -227,3 +229,19 @@ The internal Worker interface exposes:
 Both operations require a currently valid RUNNING lease and exact fencing token. Checkpoint payloads must be JSON objects, no larger than 1 MiB, and pass defense-in-depth credential field/pattern screening. Sequence numbers increase within each task attempt. Checkpoints do not change task.version or append lifecycle events.
 
 See [Task Checkpoint Design](task-checkpoints.md) for payload structure, SQL model, read/write protocol, LangGraph adapter boundary, and the reason checkpoint persistence is not by itself exactly-once recovery.
+
+
+## 13. Tool execution ledger
+
+The `agent_tool_executions` table stores one record per logical `(task_id, tool_call_id)`. It is a write-ahead record for Connector side effects; it is separate from the graph checkpoint.
+
+The internal `ToolExecutionLedger` provides:
+- `begin_call(...)`: validate the live Worker lease, then create STARTED before the Connector call. Only the first caller receives `EXECUTE`.
+- `complete_call(...)`: record SUCCEEDED, FAILED, or UNKNOWN only while the original Worker still owns the current lease.
+- A repeated SUCCEEDED call returns CACHED_RESULT.
+- A STARTED record from an earlier attempt becomes UNKNOWN; STARTED in the same attempt, FAILED, and UNKNOWN return RECONCILIATION_REQUIRED. They are never automatically reissued.
+- The ledger stores a SHA-256 request fingerprint rather than raw request arguments. Connector result/error data must be redacted before persistence.
+
+A stable tool_call_id and idempotency_key must survive checkpoint restore and task retry. A downstream idempotency key is only useful when the remote provider explicitly guarantees its behavior. The ledger cannot turn a non-idempotent external API into an exactly-once API.
+
+The current implementation is the internal ledger/repository foundation. It does not yet dispatch Connector calls, resolve UNKNOWN results against external systems, or start a Worker process loop. See [Tool Execution Ledger Design](tool-execution-ledger.md).
