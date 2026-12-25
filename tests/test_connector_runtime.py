@@ -8,6 +8,7 @@ from app.connectors.base import (
     ConnectorExecutionContext,
     ConnectorExecutionError,
     ToolInputInvalid,
+    ToolPermission,
     ToolPermissionDenied,
     ToolReconciliationRequired,
 )
@@ -214,6 +215,7 @@ def test_tool_router_validates_capability_and_dispatches_through_ledger():
             tool_call_id="graph:node-1:call-0",
             idempotency_key="task-123:node-1:call-0",
             allowed_tools={"github.get_repository"},
+            allowed_permissions={ToolPermission.READ},
             worker_context=worker_context,
         )
         assert result["default_branch"] == "main"
@@ -228,6 +230,7 @@ def test_tool_router_validates_capability_and_dispatches_through_ledger():
                 tool_call_id="not-allowed",
                 idempotency_key="not-allowed",
                 allowed_tools=set(),
+                allowed_permissions={ToolPermission.READ},
                 worker_context=worker_context,
             )
         assert len(requested) == 1
@@ -239,6 +242,7 @@ def test_tool_router_validates_capability_and_dispatches_through_ledger():
                 tool_call_id="invalid-input",
                 idempotency_key="invalid-input",
                 allowed_tools={"github.get_file"},
+                allowed_permissions={ToolPermission.READ},
                 worker_context=worker_context,
             )
         assert len(requested) == 1
@@ -263,6 +267,7 @@ def test_tool_router_returns_cached_result_without_connector_call():
             tool_call_id="cached-call",
             idempotency_key="cached-key",
             allowed_tools={"github.get_repository"},
+            allowed_permissions={ToolPermission.READ},
             worker_context=worker_context,
         )
         assert result == worker_context.cached
