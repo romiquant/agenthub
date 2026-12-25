@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     mem0_collection: str = "agenthub_memories"
     mem0_history_db_path: str = ".data/mem0/history.db"
 
+    github_token: str | None = Field(default=None, repr=False)
+    github_allowed_repositories: str = ""
+    github_timeout_seconds: float = 10.0
+
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_db: str = "agenthub"
