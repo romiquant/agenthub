@@ -13,9 +13,7 @@ from app.main import app
 
 def make_token(claims):
     settings = get_settings()
-    payload = {"sub": "alice", "tenant_id": "acme", "exp": int(time.time()) + 60}
-    payload.update(claims)
-    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    return jwt.encode(claims, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
 def test_auth_rejects_missing_token():
@@ -25,7 +23,9 @@ def test_auth_rejects_missing_token():
 
 def test_principal_uses_signed_claims():
     settings = get_settings()
-    token = make_token({})
+    token = make_token(
+        {"sub": "alice", "tenant_id": "acme", "exp": int(time.time()) + 60}
+    )
     principal = get_principal(
         HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
         settings,
@@ -40,6 +40,7 @@ def test_principal_uses_signed_claims():
         {"sub": "alice", "exp": int(time.time()) + 60},
         {"sub": "", "tenant_id": "acme", "exp": int(time.time()) + 60},
         {"sub": "alice", "tenant_id": "x" * 257, "exp": int(time.time()) + 60},
+        {"sub": "alice", "tenant_id": "acme", "exp": int(time.time()) - 1},
     ],
 )
 def test_principal_rejects_invalid_identity_claims(claims):
