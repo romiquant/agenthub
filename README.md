@@ -7,7 +7,7 @@ AgentHub connects external systems through **Connectors**, packages professional
 ## Current milestone: Memory Service
 
 The current development milestone is the long-term Memory Service:
-- FastAPI API for add, semantic search, list, get, update, and delete.
+- FastAPI API for add, semantic search, list, get, update, delete, and deterministic fact-key upsert.
 - Mem0 OSS 2.2.1 adapter behind a provider protocol.
 - Optional source references stored in Mem0 metadata (`conversation`, `task`, `connector`, or `manual`).
 - Mem0 anonymous telemetry disabled by default.
@@ -68,6 +68,7 @@ API endpoints:
 - `GET /api/v1/memories?limit=20`
 - `GET /api/v1/memories/{memory_id}`
 - `PATCH /api/v1/memories/{memory_id}` with `{"text":"..."}`
+- `PUT /api/v1/memories/facts/{fact_key}` with `{"text":"...","source":{"type":"task","id":"task-123"}}`
 - `DELETE /api/v1/memories/{memory_id}`
 - `GET /health/live`, `GET /health/ready`
 
@@ -93,7 +94,8 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 - Do not commit `.env`, API keys, database passwords, or real user data.
 - Tenant/user identity comes from verified JWT claims. Never accept client-supplied identity as the memory scope.
 - The Mem0 SDK is pinned because its OSS and hosted Platform APIs differ.
-- Mem0 OSS 2.2.1's default extraction path is ADD-only; automatic superseding of conflicting facts is not assumed. Use the explicit update endpoint for a known memory ID; automated fact conflict resolution remains a future AgentHub policy.
+- Mem0 OSS 2.2.1's default extraction path is ADD-only; automatic superseding of conflicting facts is not assumed. Use explicit update for a known memory ID, or `PUT /api/v1/memories/facts/{fact_key}` when the caller has a stable fact key. This upsert is serialized with a PostgreSQL advisory lock per tenant/user + fact key; it does not infer keys or resolve arbitrary natural-language conflicts.
+- Fact keys are caller-defined stable identifiers (for example `profile.backend_language`). A fact key is unique within one tenant/user scope, not globally.
 - Source metadata is a caller-supplied reference, not cryptographic proof that the external source exists or was verified.
 - DELETE removes the active vector record so it disappears from Get/Search/List, but Mem0 OSS records a DELETE event with the previous text in its SQLite history store. This is not full physical erasure; a separate hard-delete workflow is required before claiming compliance-grade deletion.
 - Mem0 anonymous telemetry is disabled by default; set `MEM0_TELEMETRY=true` explicitly to opt in.
