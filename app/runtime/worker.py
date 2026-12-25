@@ -16,6 +16,10 @@ class WorkerService:
         self._repository = repository
         self._lease_seconds = lease_seconds
 
+    @property
+    def lease_seconds(self) -> int:
+        return self._lease_seconds
+
     @staticmethod
     def _validate_worker_id(worker_id: str) -> None:
         if not worker_id or len(worker_id) > 128:
