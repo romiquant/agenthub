@@ -3,7 +3,6 @@ import time
 import jwt
 from fastapi.testclient import TestClient
 
-from app.auth import get_principal
 from app.config import get_settings
 from app.dependencies import get_memory_service
 from app.main import app
