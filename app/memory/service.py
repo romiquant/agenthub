@@ -28,8 +28,14 @@ class MemoryService:
             raise MemoryNotFound
         return record
 
-    def add(self, principal: Principal, messages: list[dict[str, str]]) -> dict[str, Any]:
-        return self._provider.add(messages, scope=self._scope(principal))
+    def add(
+        self,
+        principal: Principal,
+        messages: list[dict[str, str]],
+        source: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        metadata = {"agenthub_source": source} if source else None
+        return self._provider.add(messages, scope=self._scope(principal), metadata=metadata)
 
     @staticmethod
     def _require_scoped_results(result: dict[str, Any], scope: str) -> dict[str, Any]:
