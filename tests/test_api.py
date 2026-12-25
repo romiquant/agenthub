@@ -14,13 +14,14 @@ class ApiFakeProvider:
         self.rows = {}
         self.next_id = 1
 
-    def add(self, messages, *, scope):
+    def add(self, messages, *, scope, metadata=None):
         memory_id = f"api-{self.next_id}"
         self.next_id += 1
         self.rows[memory_id] = {
             "id": memory_id,
             "user_id": scope,
             "memory": messages[-1]["content"],
+            "metadata": metadata or {},
         }
         return {"results": [{"id": memory_id, "event": "ADD"}]}
 
@@ -60,7 +61,15 @@ def test_memory_crud_api_and_tenant_isolation():
         create = client.post(
             "/api/v1/memories",
             headers=headers,
-            json={"messages": [{"role": "user", "content": "I use Python"}]},
+            json={
+                "messages": [{"role": "user", "content": "I use Python"}],
+                "source": {
+                    "type": "conversation",
+                    "id": "conversation-123",
+                    "message_id": "message-456",
+                    "skill_id": "code-analysis",
+                },
+            },
         )
         assert create.status_code == 200
         memory_id = create.json()["results"][0]["id"]
@@ -80,6 +89,12 @@ def test_memory_crud_api_and_tenant_isolation():
         fetched = client.get(f"/api/v1/memories/{memory_id}", headers=headers)
         assert fetched.status_code == 200
         assert fetched.json()["memory"] == "I use Python"
+        assert fetched.json()["metadata"]["agenthub_source"] == {
+            "type": "conversation",
+            "id": "conversation-123",
+            "message_id": "message-456",
+            "skill_id": "code-analysis",
+        }
 
         updated = client.patch(
             f"/api/v1/memories/{memory_id}",
