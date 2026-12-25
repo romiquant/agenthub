@@ -28,7 +28,7 @@ The extraction prompt is a quality hint, not an authorization or security bounda
 - Temporary execution state belongs in Runtime task state/checkpoints, not in long-term Memory.
 - A recommendation produced by an LLM is not user consent. The Runtime must set user confirmation only after an explicit user request or a real confirmation action.
 
-The current prompt cannot guarantee that the model will obey every exclusion. Credentials and sensitive data must be filtered before the provider call in a future deterministic policy layer; do not treat prompt instructions as DLP.
+The current prompt cannot guarantee that the model will obey every exclusion. The implemented policy screens common credential patterns before the provider call, but this is defense in depth rather than complete DLP. Additional secret formats and sensitive-data classifiers require separate evaluation.
 
 ## 3. Default extraction instruction
 
