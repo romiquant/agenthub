@@ -31,3 +31,9 @@ class MemorySearchRequest(StrictRequest):
 
 class MemoryUpdateRequest(StrictRequest):
     text: str = Field(min_length=1, max_length=20000)
+
+
+
+class MemoryFactUpsertRequest(StrictRequest):
+    text: str = Field(min_length=1, max_length=20000)
+    source: MemorySource
