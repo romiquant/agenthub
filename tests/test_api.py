@@ -103,6 +103,7 @@ def test_memory_crud_api_and_tenant_isolation():
         )
         assert updated.status_code == 200
         assert updated.json()["memory"] == "I use Go"
+        assert updated.json()["metadata"]["agenthub_source"]["id"] == "conversation-123"
 
         other_tenant_headers = {"Authorization": f"Bearer {token_for(tenant_id='other')}"}
         hidden = client.get(f"/api/v1/memories/{memory_id}", headers=other_tenant_headers)
