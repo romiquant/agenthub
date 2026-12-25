@@ -1,8 +1,10 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class StrictRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
 class Message(StrictRequest):
@@ -10,8 +12,16 @@ class Message(StrictRequest):
     content: str = Field(min_length=1, max_length=20000)
 
 
+class MemorySource(StrictRequest):
+    type: Literal["conversation", "task", "connector", "manual"]
+    id: str = Field(min_length=1, max_length=256)
+    message_id: str | None = Field(default=None, min_length=1, max_length=256)
+    skill_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class MemoryAddRequest(StrictRequest):
     messages: list[Message] = Field(min_length=1, max_length=100)
+    source: MemorySource | None = None
 
 
 class MemorySearchRequest(StrictRequest):
