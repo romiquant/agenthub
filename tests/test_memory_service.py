@@ -92,7 +92,9 @@ def test_owner_can_get_update_and_delete_memory():
     memory_id = added["results"][0]["id"]
 
     assert service.get(owner, memory_id)["memory"] == "old value"
-    assert service.update(owner, memory_id, "new value")["memory"] == "new value"
+    updated = service.update(owner, memory_id, "new value")
+    assert updated["memory"] == "new value"
+    assert updated["metadata"] == {}
     assert service.delete(owner, memory_id)["deleted"] is True
     assert memory_id not in provider.rows
 
