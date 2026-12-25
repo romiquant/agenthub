@@ -6,28 +6,31 @@ AgentHub connects external systems through **Connectors**, packages professional
 
 ## Current milestone: Memory Service
 
-This repository is in early development. The first vertical slice provides:
-- FastAPI endpoints for adding, searching, listing, updating, and deleting memories.
-- A Mem0 OSS adapter behind a provider protocol.
-- JWT-authenticated tenant/user identity; callers cannot choose their own memory scope.
-- PostgreSQL + pgvector configuration for Mem0.
-- Docker Compose, health endpoints, and unit tests for identity scoping.
+The current development milestone is the long-term Memory Service:
+- FastAPI API for add, semantic search, list, get, update, and delete.
+- Mem0 OSS 2.2.1 adapter behind a provider protocol.
+- JWT-derived tenant/user scope; clients cannot choose their own memory namespace.
+- PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
+- Unit, API, adapter-contract, and opt-in integration tests.
+
+The detailed design, including API contracts, data isolation, Mem0 OSS method mapping, storage, and test strategy, is in [Memory Service Technical Design](docs/architecture/memory-service.md).
 
 ### Architecture
 
 ```text
 Client -- Bearer JWT (sub + tenant_id) --> FastAPI
-  --> MemoryService (derives tenant/user namespace)
+  --> MemoryService (derives opaque tenant/user scope)
   --> MemoryProvider protocol
-  --> Mem0 OSS
+  --> Mem0 OSS Memory
   --> PostgreSQL + pgvector
+  --> SQLite history store
 ```
 
-Mem0 is the memory engine, not the authorization boundary. AgentHub derives the Mem0 user scope from verified JWT claims. Update/delete additionally verify that the memory ID appears in the caller's scoped memory list.
+Mem0 is the memory engine, not the authorization boundary. AgentHub derives the Mem0 user scope from verified JWT claims. Single-record get/update/delete operations verify record ownership before returning or mutating data.
 
 ## Run locally
 
-Requirements: Python 3.12+, Docker Compose, and an OpenAI API key for the default Mem0 LLM/embedder.
+Requirements: Python 3.12+, Docker Compose, and an OpenAI API key for the Mem0 LLM and embedding model.
 
 ```bash
 cp .env.example .env
@@ -37,7 +40,7 @@ docker compose up --build
 
 API docs: http://localhost:8000/docs
 
-Create a development JWT (do not use this approach in production):
+Create a development JWT (for local development only):
 
 ```python
 import time, jwt
@@ -57,34 +60,45 @@ curl -X POST http://localhost:8000/api/v1/memories \
   -d '{"messages":[{"role":"user","content":"I prefer Python for backend services."}]}'
 ```
 
-Endpoints:
+API endpoints:
 - `POST /api/v1/memories`
 - `POST /api/v1/memories/search`
-- `GET /api/v1/memories`
-- `PATCH /api/v1/memories/{memory_id}`
+- `GET /api/v1/memories?limit=20`
+- `GET /api/v1/memories/{memory_id}`
+- `PATCH /api/v1/memories/{memory_id}` with `{"text":"..."}`
 - `DELETE /api/v1/memories/{memory_id}`
 - `GET /health/live`, `GET /health/ready`
 
 ## Tests
+
+Unit and API tests do not require an OpenAI key:
 
 ```bash
 pip install -e ".[dev]"
 pytest
 ```
 
+The real Mem0 + PostgreSQL + pgvector integration test is opt-in and incurs model API usage:
+
+```bash
+# Start PostgreSQL first, configure .env, then:
+RUN_MEM0_INTEGRATION=1 pytest -m integration
+```
+
 ## Security and known limitations
 
-- Configure a strong secret and integrate a real identity provider before deployment.
-- Do not expose development JWT signing examples or default credentials in production.
-- Memory scope is tenant + user. Authorization must remain server-side; never trust a tenant/user ID from request JSON.
-- Mem0 provider behavior and the selected pgvector configuration must be integration-tested against the exact pinned Mem0 release before production use.
-- The current readiness endpoint checks process readiness only; database/provider readiness checks are a follow-up.
+- Development JWT signing is not a production identity provider. Configure strong secrets, issuer/audience validation, and key rotation for production.
+- Do not commit `.env`, API keys, database passwords, or real user data.
+- Tenant/user identity comes from verified JWT claims. Never accept client-supplied identity as the memory scope.
+- The Mem0 SDK is pinned because its OSS and hosted Platform APIs differ.
+- The service currently uses Mem0's synchronous SDK through synchronous FastAPI handlers.
+- PostgreSQL and Mem0 history use separate persistent stores. The first deployment targets a single API instance; SQLite history sharing across multiple API replicas is not claimed.
+- The integration test requires PostgreSQL + pgvector and a valid model API key.
 - This is an early personal project, not a production-ready service.
 
 ## Roadmap
 
-1. Harden Memory Service: integration tests, source/provenance, deletion semantics, conflict policy, token-budgeted retrieval.
-2. Agent Runtime: task state machine, durable checkpoints, lease/fencing, approval and cancellation.
-3. Connectors and Skills: GitHub Connector + Code Analysis Skill.
-4. Incident Investigation Skill with metrics/log evidence.
-5. Sandbox, observability, and failure-injection demos.
+1. Complete Memory Service behavior and persistence integration.
+2. Add memory provenance, conflict policy, deletion semantics, and token-budgeted retrieval.
+3. Implement Agent Runtime task lifecycle and durable recovery.
+4. Add Connectors and Skills, beginning with GitHub code analysis.
