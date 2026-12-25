@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-3-small"
     embedding_dims: int = 1536
     mem0_collection: str = "agenthub_memories"
-    mem0_history_db_path: str = "/data/mem0/history.db"
+    mem0_history_db_path: str = ".data/mem0/history.db"
 
     postgres_host: str = "localhost"
     postgres_port: int = 5432
