@@ -93,12 +93,12 @@ def test_add_search_and_list_always_use_derived_scope():
     service = MemoryService(provider)
     owner = principal()
 
-    service.add(owner, [{"role": "user", "content": "hello"}])
+    service.add(owner, [{"role": "user", "content": "hello"}], write_intent="explicit_user_request")
     service.search(owner, "hello", 7)
     service.get_all(owner, 9)
 
     expected_scope = MemoryService._scope(owner)
-    assert provider.calls[0] == ("add", expected_scope, None, True)
+    assert provider.calls[0] == ("add", expected_scope, {"agenthub_memory_type": "semantic", "agenthub_write_intent": "explicit_user_request", "agenthub_user_confirmed": False}, True)
     assert provider.calls[1] == ("search", expected_scope, 7)
     assert provider.calls[2] == ("get_all", expected_scope, 9, None)
 
@@ -107,7 +107,7 @@ def test_owner_can_get_update_and_delete_memory():
     provider = FakeProvider()
     service = MemoryService(provider)
     owner = principal()
-    added = service.add(owner, [{"role": "user", "content": "old value"}])
+    added = service.add(owner, [{"role": "user", "content": "old value"}], write_intent="explicit_user_request")
     memory_id = added["results"][0]["id"]
 
     assert service.get(owner, memory_id)["memory"] == "old value"
@@ -124,7 +124,7 @@ def test_other_tenant_cannot_access_memory(operation):
     service = MemoryService(provider)
     owner = principal("tenant-a", "same-user")
     attacker = principal("tenant-b", "same-user")
-    memory_id = service.add(owner, [{"role": "user", "content": "private"}])["results"][0]["id"]
+    memory_id = service.add(owner, [{"role": "user", "content": "private"}], write_intent="explicit_user_request")["results"][0]["id"]
     call_count_before = len(provider.calls)
 
     with pytest.raises(MemoryNotFound):
@@ -171,19 +171,20 @@ def test_add_persists_source_metadata_under_agenthub_namespace():
         principal(),
         [{"role": "user", "content": "Investigate consumer lag"}],
         source=source,
+        write_intent="explicit_user_request",
     )
     memory_id = added["results"][0]["id"]
 
-    assert provider.rows[memory_id]["metadata"] == {"agenthub_source": source}
+    assert provider.rows[memory_id]["metadata"] == {"agenthub_memory_type": "semantic", "agenthub_write_intent": "explicit_user_request", "agenthub_user_confirmed": False, "agenthub_source": source}
     assert provider.calls[0][0] == "add"
-    assert provider.calls[0][2] == {"agenthub_source": source}
+    assert provider.calls[0][2] == {"agenthub_memory_type": "semantic", "agenthub_write_intent": "explicit_user_request", "agenthub_user_confirmed": False, "agenthub_source": source}
 
 
 def test_deleted_memory_disappears_from_search_and_list():
     provider = FakeProvider()
     service = MemoryService(provider)
     owner = principal()
-    created = service.add(owner, [{"role": "user", "content": "Retire this memory"}])
+    created = service.add(owner, [{"role": "user", "content": "Retire this memory"}], write_intent="explicit_user_request")
     memory_id = created["results"][0]["id"]
 
     service.delete(owner, memory_id)
@@ -202,21 +203,27 @@ def test_fact_upsert_creates_then_updates_same_memory_and_appends_sources():
     source_a = {"type": "conversation", "id": "conv-1"}
     source_b = {"type": "task", "id": "task-2"}
 
-    first = service.upsert_fact(owner, "profile.backend_language", "Uses Go", source_a)
+    first = service.upsert_fact(owner, "profile.backend_language", "Uses Go", source_a, write_intent="explicit_user_request")
     memory_id = first["memory"]["id"]
     assert first["action"] == "created"
     assert first["memory"]["memory"] == "Uses Go"
     assert first["memory"]["metadata"] == {
         "agenthub_fact_key": "profile.backend_language",
+        "agenthub_memory_type": "semantic",
+        "agenthub_write_intent": "explicit_user_request",
+        "agenthub_user_confirmed": False,
         "agenthub_sources": [source_a],
     }
 
-    second = service.upsert_fact(owner, "profile.backend_language", "Uses Python", source_b)
+    second = service.upsert_fact(owner, "profile.backend_language", "Uses Python", source_b, write_intent="explicit_user_request")
     assert second["action"] == "updated"
     assert second["memory"]["id"] == memory_id
     assert second["memory"]["memory"] == "Uses Python"
     assert second["memory"]["metadata"] == {
         "agenthub_fact_key": "profile.backend_language",
+        "agenthub_memory_type": "semantic",
+        "agenthub_write_intent": "explicit_user_request",
+        "agenthub_user_confirmed": False,
         "agenthub_sources": [source_a, source_b],
     }
     assert lock.acquired == [
@@ -231,8 +238,8 @@ def test_fact_upsert_deduplicates_repeated_source_references():
     owner = principal()
     source = {"type": "conversation", "id": "conv-1"}
 
-    first = service.upsert_fact(owner, "profile.language", "Uses Go", source)
-    second = service.upsert_fact(owner, "profile.language", "Uses Python", source)
+    first = service.upsert_fact(owner, "profile.language", "Uses Go", source, write_intent="explicit_user_request")
+    second = service.upsert_fact(owner, "profile.language", "Uses Python", source, write_intent="explicit_user_request")
 
     assert first["memory"]["id"] == second["memory"]["id"]
     assert second["memory"]["metadata"]["agenthub_sources"] == [source]
@@ -243,8 +250,8 @@ def test_fact_upsert_isolated_between_tenants():
     service = MemoryService(provider, fact_lock=FakeFactLock())
     source = {"type": "manual", "id": "manual-1"}
 
-    tenant_a = service.upsert_fact(principal("tenant-a", "shared-user"), "profile.language", "Go", source)
-    tenant_b = service.upsert_fact(principal("tenant-b", "shared-user"), "profile.language", "Python", source)
+    tenant_a = service.upsert_fact(principal("tenant-a", "shared-user"), "profile.language", "Go", source, write_intent="explicit_user_request")
+    tenant_b = service.upsert_fact(principal("tenant-b", "shared-user"), "profile.language", "Python", source, write_intent="explicit_user_request")
 
     assert tenant_a["memory"]["id"] != tenant_b["memory"]["id"]
     assert tenant_a["memory"]["user_id"] != tenant_b["memory"]["user_id"]
@@ -294,7 +301,7 @@ def test_explicit_update_and_delete_of_fact_record_share_fact_lock():
     owner = principal()
     source = {"type": "manual", "id": "manual-source"}
 
-    created = service.upsert_fact(owner, "profile.language", "Uses Go", source)
+    created = service.upsert_fact(owner, "profile.language", "Uses Go", source, write_intent="explicit_user_request")
     memory_id = created["memory"]["id"]
     service.update(owner, memory_id, "Uses Python")
     service.delete(owner, memory_id)
