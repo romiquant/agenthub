@@ -74,7 +74,7 @@ Until checkpoint/recovery exists, expired RUNNING tasks require operational insp
 - Claim update + TASK_CLAIMED event are atomic.
 - Terminal update + TASK_SUCCEEDED/TASK_FAILED/TASK_CANCELLED event are atomic.
 - Heartbeat is a conditional UPDATE only; it does not write task events.
-- PostgreSQL NOW() is the authoritative time source for lease comparisons.
+- PostgreSQL `clock_timestamp()` is the authoritative wall-clock time source for lease creation, renewal, and expiry comparisons. Do not use `NOW()` for lease validity because it is fixed at transaction start.
 - Worker identity is a service identity, never a user-supplied task field.
 
 ## 8. Tests
