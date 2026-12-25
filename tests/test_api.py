@@ -211,7 +211,7 @@ def test_fact_upsert_api_validates_fact_key_and_source():
     provider = ApiFakeProvider()
     app.dependency_overrides[get_memory_service] = lambda: MemoryService(
         provider,
-        fact_lock=__import__("tests.test_memory_service", fromlist=["FakeFactLock"]).FakeFactLock(),
+        fact_lock=ApiFactLock(),
     )
     client = TestClient(app)
     try:
