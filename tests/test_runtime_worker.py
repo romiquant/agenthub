@@ -196,6 +196,14 @@ def test_stale_or_expired_worker_cannot_write_or_read_checkpoints():
             {"payload": float("nan")},
         )
 
+    with pytest.raises(ValueError, match="credential"):
+        worker.save_checkpoint(
+            task_id,
+            "worker-a",
+            claimed["fencing_token"],
+            {"api_key": "not-even-a-real-key"},
+        )
+
     stored = repository._rows[("tenant-a", "alice", task_id)]
     stored["lease_expires_at"] = "2000-01-01T00:00:00+00:00"
 
@@ -211,3 +219,28 @@ def test_stale_or_expired_worker_cannot_write_or_read_checkpoints():
         worker.get_latest_checkpoint(task_id, "worker-a", claimed["fencing_token"])
 
     assert repository.checkpoints.get(task_id, []) == []
+
+
+
+def test_checkpoint_size_limit_and_safe_secret_reference():
+    repository, _, _, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+    assert claimed is not None
+    task_id = UUID(task["id"])
+    token = claimed["fencing_token"]
+
+    with pytest.raises(ValueError, match="1 MiB"):
+        worker.save_checkpoint(
+            task_id,
+            "worker-a",
+            token,
+            {"large": "x" * (1_048_577)},
+        )
+
+    saved = worker.save_checkpoint(
+        task_id,
+        "worker-a",
+        token,
+        {"credential_ref": "vault://agenthub/dev/credential-1"},
+    )
+    assert saved["sequence"] == 1
