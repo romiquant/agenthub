@@ -7,7 +7,6 @@ from app.runtime.repository import (
     CancellationRequested,
     LeaseLost,
 )
-from app.runtime.state import TaskStatus
 from app.runtime.tool_ledger import (
     SideEffectClass,
     ToolExecutionLedger,
