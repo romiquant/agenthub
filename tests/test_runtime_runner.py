@@ -8,7 +8,6 @@ from app.runtime.repository import InMemoryTaskRepository, LeaseLost
 from app.runtime.runner import (
     TaskCancellationRequested,
     TaskHandlerRegistry,
-    WorkerLeaseLost,
     WorkerLoop,
 )
 from app.runtime.service import TaskService
@@ -118,7 +117,7 @@ def test_worker_loop_does_not_write_after_lease_loss():
         def heartbeat(self, task_id, worker_id, fencing_token):
             raise LeaseLost
 
-    worker = LeaseLostWorker(repository._repository, lease_seconds=30)
+    worker = LeaseLostWorker(base_worker._repository, lease_seconds=30)
 
     def handler(_task, context):
         deadline = time.monotonic() + 2
