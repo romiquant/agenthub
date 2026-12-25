@@ -1,6 +1,5 @@
 import logging
 import threading
-from collections.abc import Callable
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -182,8 +181,8 @@ class WorkerLoop:
     ):
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker_id must contain 1 to 128 characters")
-        if heartbeat_interval <= 0:
-            raise ValueError("heartbeat_interval must be positive")
+        if heartbeat_interval <= 0 or heartbeat_interval >= worker.lease_seconds:
+            raise ValueError("heartbeat_interval must be positive and shorter than the Worker lease")
         self._worker = worker
         self._handlers = handlers
         self._worker_id = worker_id
@@ -267,6 +266,11 @@ class WorkerLoop:
                     fencing_token,
                     "UNSUPPORTED_TASK_TYPE",
                 )
+            except CancellationRequested:
+                try:
+                    return self._acknowledge_cancel(task_id, fencing_token)
+                except (LeaseLost, ValueError):
+                    return {"status": "lease_lost", "task_id": str(task_id)}
             except LeaseLost:
                 return {"status": "lease_lost", "task_id": str(task_id)}
 
@@ -327,6 +331,11 @@ class WorkerLoop:
                     "TASK_HANDLER_FAILED",
                     type(handler_error).__name__,
                 )
+            except CancellationRequested:
+                try:
+                    return self._acknowledge_cancel(task_id, fencing_token)
+                except (LeaseLost, ValueError):
+                    return {"status": "lease_lost", "task_id": str(task_id)}
             except LeaseLost:
                 return {"status": "lease_lost", "task_id": str(task_id)}
 
