@@ -63,7 +63,9 @@ class MemoryService:
     def update(self, principal: Principal, memory_id: str, text: str) -> dict[str, Any]:
         scope = self._scope(principal)
         self._require_owned(self._provider.get(memory_id), scope)
-        return self._provider.update(memory_id, text=text)
+        self._provider.update(memory_id, text=text)
+        # Mem0 OSS returns an acknowledgement, not the updated record.
+        return self._require_owned(self._provider.get(memory_id), scope)
 
     def delete(self, principal: Principal, memory_id: str) -> dict[str, Any]:
         scope = self._scope(principal)
