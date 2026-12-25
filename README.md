@@ -13,9 +13,10 @@ The current development milestone is the long-term Memory Service:
 - Mem0 anonymous telemetry disabled by default.
 - JWT-derived tenant/user scope; clients cannot choose their own memory namespace.
 - PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
-- Unit, API, adapter-contract, and opt-in integration tests.
+- Deterministic Memory Policy for write intent, user confirmation, memory type, task-local rejection, and common credential-pattern blocking.
+- Unit, API, adapter-contract, PostgreSQL lock, and opt-in Mem0 integration tests.
 
-The detailed design, including API contracts, data isolation, Mem0 OSS method mapping, storage, and test strategy, is in [Memory Service Technical Design](docs/architecture/memory-service.md). The extraction boundary between durable memories and temporary task context is described in [Memory Write Policy](docs/architecture/memory-write-policy.md).
+The detailed design, including API contracts, data isolation, Mem0 OSS method mapping, storage, and test strategy, is in [Memory Service Technical Design](docs/architecture/memory-service.md). The deterministic write gates and Runtime contract are described in [Memory Write Policy](docs/architecture/memory-write-policy.md). The extraction boundary between durable memories and temporary task context is described in [Memory Write Policy](docs/architecture/memory-write-policy.md).
 
 ### Architecture
 
