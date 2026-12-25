@@ -288,3 +288,85 @@ def test_fact_upsert_api_returns_503_when_lock_is_unavailable():
         assert response.status_code == 503
     finally:
         app.dependency_overrides.clear()
+
+
+
+def test_memory_api_requires_confirmation_for_runtime_recommendations():
+    provider = ApiFakeProvider()
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(provider)
+    client = TestClient(app)
+    try:
+        response = client.post(
+            "/api/v1/memories",
+            headers={"Authorization": f"Bearer {token_for()}"},
+            json={
+                "messages": [{"role": "user", "content": "The user seems to prefer Python."}],
+                "write_intent": "runtime_recommendation",
+                "memory_type": "semantic",
+            },
+        )
+        assert response.status_code == 202
+        assert response.json() == {
+            "status": "confirmation_required",
+            "reason": "runtime_recommendation_requires_user_confirmation",
+            "memory_type": "semantic",
+        }
+        assert provider.rows == {}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_memory_api_rejects_task_local_and_credential_content():
+    provider = ApiFakeProvider()
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(provider)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {token_for()}"}
+    try:
+        task_local = client.post(
+            "/api/v1/memories",
+            headers=headers,
+            json={
+                "messages": [{"role": "user", "content": "Use staging for this task only."}],
+                "write_intent": "task_local",
+                "user_confirmed": True,
+            },
+        )
+        assert task_local.status_code == 422
+        assert task_local.json()["detail"] == "task_local_context_belongs_in_runtime_checkpoint"
+
+        credential = client.post(
+            "/api/v1/memories",
+            headers=headers,
+            json={
+                "messages": [{"role": "user", "content": "api_key=sk-proj-123456789012345678901234"}],
+                "write_intent": "explicit_user_request",
+            },
+        )
+        assert credential.status_code == 422
+        assert credential.json()["detail"] == "credential_like_content_not_allowed"
+        assert provider.rows == {}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_confirmed_memory_recommendation_persists_memory_type():
+    provider = ApiFakeProvider()
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(provider)
+    client = TestClient(app)
+    try:
+        response = client.post(
+            "/api/v1/memories",
+            headers={"Authorization": f"Bearer {token_for()}"},
+            json={
+                "messages": [{"role": "user", "content": "The user's recurring workflow is weekly planning."}],
+                "write_intent": "runtime_recommendation",
+                "user_confirmed": True,
+                "memory_type": "procedural",
+            },
+        )
+        assert response.status_code == 200
+        memory_id = response.json()["results"][0]["id"]
+        assert provider.rows[memory_id]["metadata"]["agenthub_memory_type"] == "procedural"
+        assert provider.rows[memory_id]["metadata"]["agenthub_user_confirmed"] is True
+    finally:
+        app.dependency_overrides.clear()
