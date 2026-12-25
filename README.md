@@ -15,7 +15,7 @@ The current development milestone is the long-term Memory Service:
 - PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
 - Unit, API, adapter-contract, and opt-in integration tests.
 
-The detailed design, including API contracts, data isolation, Mem0 OSS method mapping, storage, and test strategy, is in [Memory Service Technical Design](docs/architecture/memory-service.md).
+The detailed design, including API contracts, data isolation, Mem0 OSS method mapping, storage, and test strategy, is in [Memory Service Technical Design](docs/architecture/memory-service.md). The extraction boundary between durable memories and temporary task context is described in [Memory Write Policy](docs/architecture/memory-write-policy.md).
 
 ### Architecture
 
