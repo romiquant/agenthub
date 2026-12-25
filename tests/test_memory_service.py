@@ -123,3 +123,14 @@ def test_unknown_memory_is_not_found():
     service = MemoryService(FakeProvider())
     with pytest.raises(MemoryNotFound):
         service.delete(principal(), "does-not-exist")
+
+
+
+def test_search_rejects_provider_result_from_another_scope():
+    class LeakyProvider(FakeProvider):
+        def search(self, query, *, scope, top_k):
+            return {"results": [{"id": "foreign", "user_id": "someone-else", "memory": "secret"}]}
+
+    service = MemoryService(LeakyProvider())
+    with pytest.raises(RuntimeError, match="outside the requested scope"):
+        service.search(principal(), "secret", 5)
