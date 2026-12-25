@@ -35,7 +35,7 @@ A Tool definition includes:
 ### Tool Router
 The router:
 1. Resolves only registered tool names (no dynamic import).
-2. Checks that the active Skill/runtime capability allow-list includes the tool.
+2. Checks that the active Skill/runtime capability allow-list includes the tool name and separately grants the Tool permission class (READ/WRITE/ADMIN).
 3. Validates input with the tool's Pydantic model.
 4. Calls WorkerExecutionContext.begin_tool_call before dispatch.
 5. Dispatches only when the ledger returns EXECUTE.
@@ -43,7 +43,7 @@ The router:
 7. Stops when the ledger returns RECONCILIATION_REQUIRED.
 8. Persists SUCCEEDED/FAILED/UNKNOWN through the ledger.
 
-The model can suggest a tool call and its arguments; it cannot grant itself permissions or choose credentials.
+The model can suggest a tool call and its arguments; it cannot grant itself permissions or choose credentials. The allowed tool names and permission classes come from trusted server-side Skill registration.
 
 ## 3. Authorization
 
@@ -101,8 +101,9 @@ The Tool Router must not persist raw HTTP response bodies, authorization headers
 The first implementation provides:
 - Typed Tool definitions and Pydantic validation.
 - Explicit ConnectorRegistry.
-- ToolRouter with capability allow-list.
+- ToolRouter with tool-name allow-list and separate permission-class checks.
 - GitHub read-only repository/file tools.
+- Settings-based Connector factory; an empty repository allow-list registers no GitHub tools.
 - Ledger integration for begin/cache/reconciliation/complete.
 - Unit tests using mocked HTTP responses.
 
@@ -117,10 +118,29 @@ Not included:
 ## 8. Tests
 
 - Unregistered tools are rejected.
-- Tools outside the Skill capability allow-list are rejected before connector invocation.
+- Tools outside the Skill tool-name allow-list or without an explicit permission-class grant are rejected before ledger/connector invocation.
 - Invalid tool arguments are rejected before ledger/connector calls.
 - Repository allow-list and file path traversal are enforced.
 - GitHub HTTP requests use a fixed API host and configured credentials.
 - Only EXECUTE dispatches; CACHED_RESULT avoids another HTTP request; RECONCILIATION_REQUIRED blocks dispatch.
 - Connector timeout maps to UNKNOWN; definite 404/validation errors map to FAILED.
 - Token and authorization header never appear in tool result, ledger result, or logs.
+
+
+## 9. Implementation status
+
+Implemented under `app/connectors`:
+- Typed Tool definitions and explicit ConnectorRegistry.
+- ToolRouter validates tool name, permission class, and Pydantic arguments before creating a Tool Execution Ledger record.
+- Only EXECUTE dispatches a Connector; CACHED_RESULT returns stored output; RECONCILIATION_REQUIRED prevents dispatch.
+- GitHub read-only Connector exposes repository metadata and UTF-8 file content for server-allowlisted repositories only.
+- GitHub API host is fixed, redirects disabled, timeout and response sizes bounded, path traversal rejected, and token is injected from server configuration.
+- Connector factory registers GitHub only when a non-empty `GITHUB_ALLOWED_REPOSITORIES` setting is present.
+
+Not implemented:
+- OAuth installation flow or credential vault.
+- MCP transport, Browser/Computer Use, Connector marketplace.
+- Write-capable GitHub tools or other external connectors.
+- A real Code Analysis Skill handler or production Worker process wiring.
+
+Tests use HTTPX MockTransport. They validate request construction and policy paths without making live GitHub API requests.
