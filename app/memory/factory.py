@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from mem0 import Memory
 
 from app.config import Settings
@@ -7,6 +9,9 @@ from app.memory.provider import Mem0Provider
 def create_memory_provider(settings: Settings) -> Mem0Provider:
     if not settings.openai_api_key:
         raise RuntimeError("OPENAI_API_KEY is required to initialize the Mem0 LLM and embedder")
+
+    history_path = Path(settings.mem0_history_db_path)
+    history_path.parent.mkdir(parents=True, exist_ok=True)
 
     config = {
         "llm": {
