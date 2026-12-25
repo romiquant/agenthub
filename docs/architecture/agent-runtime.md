@@ -137,10 +137,10 @@ POST /api/v1/tasks/{task_id}/cancel
 
 ## 5. Concurrency and transactional behavior
 
-- Every normal state transition uses WHERE id = ? AND version = ? AND state = ? and increments version.
-- If the version/state predicate matches no row, the update is stale and the service returns a conflict; it must not overwrite newer state.
-- Every state update and event insertion occur in the same transaction.
-- The task row is read with SELECT ... FOR UPDATE for cancellation, so repeated cancel requests are serialized.
+- User/API cancellation reads the task with SELECT ... FOR UPDATE, then updates with an expected-version predicate. Repeated cancel requests are serialized.
+- Worker claim uses FOR UPDATE SKIP LOCKED and an expected state/version predicate. Worker heartbeat/completion additionally require the current lease owner, fencing token, and an unexpired lease.
+- A stale Worker fails with LeaseLost and cannot append a terminal event.
+- Every logical state change and its event insertion occur in the same transaction; heartbeats renew the lease but do not increment task.version or append events.
 - Tenant/user scope is included in every task read/update query.
 
 This milestone does not yet claim distributed execution or recovery. Version checks provide optimistic concurrency for the API/state machine; Worker leases and fencing tokens are separate follow-up mechanisms.
