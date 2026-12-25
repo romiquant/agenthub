@@ -1,0 +1,46 @@
+from pathlib import Path
+
+from app.config import Settings
+from app.memory import factory
+
+
+class FakeMemory:
+    received_config = None
+    instance = object()
+
+    @classmethod
+    def from_config(cls, config):
+        cls.received_config = config
+        return cls.instance
+
+
+def test_factory_builds_configured_mem0_oss_provider(tmp_path, monkeypatch):
+    monkeypatch.setattr(factory, "Memory", FakeMemory)
+    history_path = tmp_path / "history" / "mem0.db"
+    settings = Settings(
+        openai_api_key="test-key",
+        mem0_history_db_path=str(history_path),
+        postgres_host="db",
+        postgres_port=5432,
+        postgres_db="agenthub_test",
+        postgres_user="agenthub",
+        postgres_password="test-password",
+        mem0_collection="test_memories",
+        embedding_model="text-embedding-3-small",
+        embedding_dims=1536,
+        mem0_llm_model="gpt-5-mini",
+    )
+
+    provider = factory.create_memory_provider(settings)
+
+    assert isinstance(provider, factory.Mem0Provider)
+    assert provider._memory is FakeMemory.instance
+    assert history_path.parent.is_dir()
+
+    config = FakeMemory.received_config
+    assert config["llm"]["config"]["model"] == "gpt-5-mini"
+    assert config["embedder"]["config"]["model"] == "text-embedding-3-small"
+    assert config["vector_store"]["provider"] == "pgvector"
+    assert config["vector_store"]["config"]["host"] == "db"
+    assert config["vector_store"]["config"]["embedding_model_dims"] == 1536
+    assert config["history_db_path"] == str(history_path)
