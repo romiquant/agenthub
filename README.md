@@ -15,12 +15,12 @@ The current development milestone is the long-term Memory Service:
 - PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
 - Deterministic Memory Policy for write intent, user confirmation, memory type, task-local rejection, and common credential-pattern blocking.
 - Runtime task lifecycle API: submit, get, and cancel with PostgreSQL-backed task/event persistence.
-- Internal Worker primitives: atomic pending-task claim, heartbeat, fencing-token-guarded completion/cancellation, and append-only task checkpoints.
+- Internal Worker primitives: atomic pending-task claim, heartbeat, fencing-token-guarded completion/cancellation, append-only task checkpoints, and a single-task WorkerLoop with explicit handler registry.
 - Checkpoints are bound to the current Worker lease, sequence-numbered per attempt, JSON-validated, limited to 1 MiB, and screened for common credential patterns.
 - Tool Execution Ledger records a logical tool call before dispatch, deduplicates by stable tool_call_id/idempotency key, caches successful outcomes, and blocks automatic re-execution when the outcome is UNKNOWN. Persisted result/error objects are size-limited and screened for common credential fields/patterns.
 - Unit, API, adapter-contract, PostgreSQL lock/task repository, and opt-in Mem0 integration tests.
 
-The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md). Worker ownership, lease renewal, and fencing are specified in [Worker Lease and Fencing](docs/architecture/worker-lease.md); checkpoint storage and its recovery boundary are in [Task Checkpoint Design](docs/architecture/task-checkpoints.md); external side-effect tracking is specified in [Tool Execution Ledger](docs/architecture/tool-execution-ledger.md).
+The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md). Worker ownership, lease renewal, and fencing are specified in [Worker Lease and Fencing](docs/architecture/worker-lease.md); checkpoint storage and its recovery boundary are in [Task Checkpoint Design](docs/architecture/task-checkpoints.md); external side-effect tracking is specified in [Tool Execution Ledger](docs/architecture/tool-execution-ledger.md). The Worker polling/handler contract is described in [Worker Process](docs/architecture/worker-process.md).
 
 ### Architecture
 
@@ -101,7 +101,7 @@ docker compose exec -T postgres psql -U agenthub -d agenthub \
   < migrations/005_tool_execution_ledger.sql
 ```
 
-The task API persists requests and supports status lookup and cancellation. The internal Worker service can claim PENDING tasks, renew leases, perform fenced terminal updates, and persist/read append-only checkpoints under the active lease. A long-running Worker process, expired-lease reassignment, checkpoint restore, Skill execution, and automatic retry/recovery are not implemented yet. The Tool Execution Ledger provides internal begin/complete records and refuses blind retries for STARTED/FAILED/UNKNOWN calls; connector execution, external reconciliation, and a recovery controller are still future work. Claimed tasks can remain RUNNING after a Worker disappears.
+The task API persists requests and supports status lookup and cancellation. The internal Worker service can claim PENDING tasks, renew leases, perform fenced terminal updates, and persist/read append-only checkpoints under the active lease. A synchronous WorkerLoop and explicit handler registry are implemented, but no production Worker process/entrypoint is deployed and no real Skill handler is registered yet. Expired-lease reassignment, checkpoint restore, Skill execution, and automatic retry/recovery are not implemented. The Tool Execution Ledger refuses blind re-execution for unresolved calls; Connector dispatch and external reconciliation are still future work. Claimed tasks can remain RUNNING after a Worker disappears.
 
 ## Tests
 
@@ -138,7 +138,7 @@ RUN_MEM0_INTEGRATION=1 pytest -m integration
 ## Roadmap
 
 1. Complete Memory Service behavior and real Mem0 + pgvector integration.
-2. Add a Worker process loop and wire Connector execution through the Tool Execution Ledger.
-3. Add external reconciliation for UNKNOWN outcomes and checkpoint-aware recovery, then integrate LangGraph.
+2. Register the first real Skill handler and connect its Connector calls through the Tool Execution Ledger.
+3. Package/deploy the WorkerLoop process and add external reconciliation for UNKNOWN outcomes before checkpoint-aware recovery.
 4. Add memory retrieval context budgeting and stronger provenance/deletion policy.
 5. Add Connectors and Skills, beginning with GitHub code analysis.
