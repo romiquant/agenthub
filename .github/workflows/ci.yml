@@ -36,6 +36,8 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Lint
         run: ruff check app tests
+      - name: Validate Docker Compose
+        run: docker compose config --quiet
       - name: Unit and API tests
         run: pytest -m "not integration"
       - name: Optional Mem0 + pgvector integration
