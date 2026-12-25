@@ -4,6 +4,8 @@ from app.config import get_settings
 from app.memory.factory import create_memory_provider
 from app.memory.lock import PostgresFactLock
 from app.memory.service import MemoryService
+from app.runtime.repository import PostgresTaskRepository
+from app.runtime.service import TaskService
 
 
 @lru_cache
@@ -13,3 +15,9 @@ def get_memory_service() -> MemoryService:
         create_memory_provider(settings),
         fact_lock=PostgresFactLock(settings),
     )
+
+
+
+@lru_cache
+def get_task_service() -> TaskService:
+    return TaskService(PostgresTaskRepository(get_settings()))
