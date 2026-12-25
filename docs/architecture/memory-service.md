@@ -6,6 +6,7 @@
 - 状态：Implementation Baseline
 - Python：3.12
 - Mem0 OSS：mem0ai 2.2.1
+- PostgreSQL Driver：Psycopg 3（binary + pool extras）
 
 ## 1. 目标与范围
 
@@ -200,7 +201,7 @@ API Key 通过环境变量注入，不能写入仓库或日志。模型名称和
 
 ### 7.2 pgvector
 
-Mem0 的 pgvector 配置使用 Python snake_case 字段：
+Mem0 的 pgvector 配置使用 Python snake_case 字段。运行时还需安装 Psycopg 3 及连接池依赖（`psycopg[binary,pool]`），仅安装 `mem0ai` 基础包并不代表已经安装 pgvector 所需驱动。配置字段包括：
 - `host`、`port`、`dbname`、`user`、`password`；
 - `collection_name`；
 - `embedding_model_dims`。
