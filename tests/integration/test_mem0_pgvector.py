@@ -1,5 +1,6 @@
 import os
 import uuid
+from contextlib import suppress
 
 import pytest
 
@@ -22,18 +23,27 @@ def test_mem0_pgvector_add_search_get_update_delete():
     settings = get_settings()
     service = MemoryService(create_memory_provider(settings))
     principal = Principal(tenant_id="integration", user_id=f"pytest-{uuid.uuid4().hex}")
+    source = {
+        "type": "task",
+        "id": f"integration-{uuid.uuid4().hex}",
+        "message_id": "pytest-message",
+        "skill_id": "integration-test",
+    }
     created_ids = []
 
     try:
         created = service.add(
             principal,
             [{"role": "user", "content": "For this integration test, my preferred editor is Vim."}],
+            source=source,
         )
         created_ids.extend(item["id"] for item in created.get("results", []) if item.get("id"))
         assert created_ids, f"Mem0 did not return an added memory: {created!r}"
 
         memory_id = created_ids[0]
-        assert service.get(principal, memory_id)["user_id"] == service._scope(principal)
+        fetched = service.get(principal, memory_id)
+        assert fetched["user_id"] == service._scope(principal)
+        assert fetched["metadata"]["agenthub_source"] == source
 
         other_tenant = Principal(tenant_id="another-tenant", user_id=principal.user_id)
         with pytest.raises(MemoryNotFound):
@@ -43,12 +53,17 @@ def test_mem0_pgvector_add_search_get_update_delete():
         assert any(item.get("id") == memory_id for item in search.get("results", []))
 
         updated = service.update(principal, memory_id, "The preferred editor is now Neovim.")
-        assert updated
+        assert updated["memory"] == "The preferred editor is now Neovim."
+        assert updated["metadata"]["agenthub_source"] == source
 
         service.delete(principal, memory_id)
         created_ids.clear()
         with pytest.raises(MemoryNotFound):
             service.get(principal, memory_id)
     finally:
-        for memory_id in created_ids:
-            service.delete(principal, memory_id)
+        try:
+            for memory_id in created_ids:
+                with suppress(MemoryNotFound):
+                    service.delete(principal, memory_id)
+        finally:
+            service.close()
