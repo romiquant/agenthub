@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from app.auth import Principal, get_principal
 from app.config import get_settings
 from app.dependencies import get_memory_service
+from app.memory.lock import FactLockUnavailable
 from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
 from app.schemas import (
     MemoryAddRequest,
@@ -141,6 +142,11 @@ def upsert_memory_fact(
             status_code=status.HTTP_409_CONFLICT,
             detail="Multiple memories already use this fact key",
         ) from None
+    except FactLockUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Fact lock service is temporarily unavailable",
+        ) from None
     except Exception:
         logger.exception("memory fact upsert failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
@@ -172,6 +178,11 @@ def update_memory(
         return service.update(principal, memory_id, body.text)
     except MemoryNotFound:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found") from None
+    except FactLockUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Fact lock service is temporarily unavailable",
+        ) from None
     except Exception:
         logger.exception("memory update failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
@@ -187,6 +198,11 @@ def delete_memory(
         return service.delete(principal, memory_id)
     except MemoryNotFound:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found") from None
+    except FactLockUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Fact lock service is temporarily unavailable",
+        ) from None
     except Exception:
         logger.exception("memory delete failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
