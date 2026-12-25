@@ -4,7 +4,13 @@ from typing import Any, Protocol
 class MemoryProvider(Protocol):
     """Storage/engine port consumed by the application service."""
 
-    def add(self, messages: list[dict[str, str]], *, scope: str) -> dict[str, Any]: ...
+    def add(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        scope: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
     def search(self, query: str, *, scope: str, top_k: int) -> dict[str, Any]: ...
 
@@ -25,8 +31,14 @@ class Mem0Provider:
     def __init__(self, memory: Any):
         self._memory = memory
 
-    def add(self, messages: list[dict[str, str]], *, scope: str) -> dict[str, Any]:
-        return self._memory.add(messages, user_id=scope)
+    def add(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        scope: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._memory.add(messages, user_id=scope, metadata=metadata)
 
     def search(self, query: str, *, scope: str, top_k: int) -> dict[str, Any]:
         return self._memory.search(query, filters={"user_id": scope}, top_k=top_k)
@@ -44,4 +56,8 @@ class Mem0Provider:
         return self._memory.delete(memory_id)
 
     def close(self) -> None:
-        self._memory.close()
+        # Memory.close() closes the SQLite history connection. Dropping the final
+        # Memory reference also lets PGVector.__del__ close its psycopg pool.
+        memory, self._memory = self._memory, None
+        if memory is not None:
+            memory.close()
