@@ -1,0 +1,142 @@
+from uuid import UUID
+
+import pytest
+
+from app.auth import Principal
+from app.runtime.repository import (
+    CancellationRequested,
+    InMemoryTaskRepository,
+    LeaseLost,
+)
+from app.runtime.service import TaskService
+from app.runtime.state import TaskStatus
+from app.runtime.worker import WorkerService
+
+
+def setup_task():
+    repository = InMemoryTaskRepository()
+    tasks = TaskService(repository)
+    principal = Principal(tenant_id="tenant-a", user_id="alice")
+    task = tasks.submit(principal, "skill_execution", {"prompt": "analyze logs"})
+    worker = WorkerService(repository, lease_seconds=30)
+    return repository, tasks, principal, task, worker
+
+
+def test_worker_claim_heartbeat_and_fenced_success():
+    repository, tasks, principal, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+
+    assert claimed is not None
+    assert claimed["id"] == task["id"]
+    assert claimed["state"] == TaskStatus.RUNNING.value
+    assert claimed["attempt"] == 1
+    assert claimed["version"] == 1
+    assert claimed["fencing_token"] == 1
+    assert claimed["lease_owner"] == "worker-a"
+
+    no_second_claim = worker.claim_next("worker-b")
+    assert no_second_claim is None
+
+    heartbeat = worker.heartbeat(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+    )
+    assert heartbeat["version"] == 1
+    assert heartbeat["lease_owner"] == "worker-a"
+
+    finished = worker.succeed(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+        {"summary": "consumer lag is caused by slow database writes"},
+    )
+    assert finished["state"] == TaskStatus.SUCCEEDED.value
+    assert finished["version"] == 2
+    assert finished["result"]["summary"].startswith("consumer lag")
+    assert finished["lease_owner"] is None
+    assert [event["event_type"] for event in repository.events] == [
+        "TASK_CREATED",
+        "TASK_CLAIMED",
+        "TASK_SUCCEEDED",
+    ]
+
+    public_task = tasks.get(principal, UUID(task["id"]))
+    assert public_task["state"] == TaskStatus.SUCCEEDED.value
+    assert "lease_owner" not in public_task
+    assert "fencing_token" not in public_task
+
+
+def test_stale_worker_token_cannot_heartbeat_or_finish():
+    repository, _, _, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+    assert claimed is not None
+
+    with pytest.raises(LeaseLost):
+        worker.heartbeat(UUID(task["id"]), "worker-a", claimed["fencing_token"] - 1)
+
+    with pytest.raises(LeaseLost):
+        worker.succeed(UUID(task["id"]), "worker-a", claimed["fencing_token"] + 1)
+
+    stored = repository._rows[
+        ("tenant-a", "alice", UUID(task["id"]))
+    ]
+    assert stored["state"] == TaskStatus.RUNNING.value
+    assert stored["version"] == 1
+    assert len(repository.events) == 2
+
+
+def test_expired_worker_lease_cannot_heartbeat_or_finish():
+    repository, _, _, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+    assert claimed is not None
+
+    stored = repository._rows[("tenant-a", "alice", UUID(task["id"]))]
+    stored["lease_expires_at"] = "2000-01-01T00:00:00+00:00"
+
+    with pytest.raises(LeaseLost):
+        worker.heartbeat(UUID(task["id"]), "worker-a", claimed["fencing_token"])
+
+    with pytest.raises(LeaseLost):
+        worker.succeed(UUID(task["id"]), "worker-a", claimed["fencing_token"])
+
+    assert stored["state"] == TaskStatus.RUNNING.value
+    assert stored["version"] == 1
+    assert len(repository.events) == 2
+
+
+def test_worker_must_acknowledge_cancel_request():
+    repository, tasks, principal, task, worker = setup_task()
+    claimed = worker.claim_next("worker-a")
+    assert claimed is not None
+
+    requested = tasks.cancel(principal, UUID(task["id"]))
+    assert requested["state"] == TaskStatus.RUNNING.value
+    assert requested["cancel_requested_at"] is not None
+
+    with pytest.raises(CancellationRequested):
+        worker.succeed(UUID(task["id"]), "worker-a", claimed["fencing_token"])
+
+    cancelled = worker.acknowledge_cancellation(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+    )
+    assert cancelled["state"] == TaskStatus.CANCELLED.value
+    assert cancelled["version"] == 3
+    assert [event["event_type"] for event in repository.events] == [
+        "TASK_CREATED",
+        "TASK_CLAIMED",
+        "CANCEL_REQUESTED",
+        "TASK_CANCELLED",
+    ]
+
+
+def test_worker_service_validates_lease_duration_and_identity():
+    repository = InMemoryTaskRepository()
+    with pytest.raises(ValueError):
+        WorkerService(repository, lease_seconds=4)
+
+    worker = WorkerService(repository)
+    with pytest.raises(ValueError):
+        worker.claim_next("")
