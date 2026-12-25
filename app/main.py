@@ -18,8 +18,15 @@ logger = logging.getLogger("agenthub.memory")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("starting AgentHub Memory Service")
-    yield
-    logger.info("stopping AgentHub Memory Service")
+    try:
+        yield
+    finally:
+        if get_memory_service.cache_info().currsize:
+            try:
+                get_memory_service().close()
+            except Exception:
+                logger.exception("failed to close Mem0 resources")
+        logger.info("stopping AgentHub Memory Service")
 
 
 settings = get_settings()
