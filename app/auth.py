@@ -21,19 +21,32 @@ def get_principal(
 ) -> Principal:
     if credentials is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Bearer token required")
+
+    decode_options = {"require": ["sub", "tenant_id", "exp"]}
+    decode_kwargs: dict[str, str] = {}
+    if settings.jwt_issuer:
+        decode_kwargs["issuer"] = settings.jwt_issuer
+    if settings.jwt_audience:
+        decode_kwargs["audience"] = settings.jwt_audience
+    else:
+        decode_options["verify_aud"] = False
+
     try:
         claims = jwt.decode(
             credentials.credentials,
             settings.jwt_secret,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "tenant_id", "exp"]},
+            options=decode_options,
+            **decode_kwargs,
         )
         tenant_id = claims["tenant_id"]
         user_id = claims["sub"]
         if not isinstance(tenant_id, str) or not isinstance(user_id, str):
-            raise ValueError("Invalid identity claims")
-        if not tenant_id or not user_id:
-            raise ValueError("Empty identity claims")
+            raise ValueError("Identity claims must be strings")
+        if not tenant_id.strip() or not user_id.strip():
+            raise ValueError("Identity claims must not be empty")
+        if len(tenant_id) > 256 or len(user_id) > 256:
+            raise ValueError("Identity claims are too long")
         return Principal(tenant_id=tenant_id, user_id=user_id)
     except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid access token") from None
