@@ -387,22 +387,29 @@ class PostgresTaskRepository:
                         worker_id, fencing_token, checkpoint_type,
                         schema_version, payload
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    SELECT
+                        task.id, task.tenant_id, task.user_id, task.attempt,
+                        %s, task.lease_owner, task.fencing_token, %s, %s, %s
+                    FROM agent_tasks AS task
+                    WHERE task.id = %s
+                      AND task.state = 'RUNNING'
+                      AND task.lease_owner = %s
+                      AND task.fencing_token = %s
+                      AND task.lease_expires_at > clock_timestamp()
                     RETURNING *
                     """,
                     (
-                        task_id,
-                        current["tenant_id"],
-                        current["user_id"],
-                        current["attempt"],
                         next_sequence,
-                        worker_id,
-                        fencing_token,
                         checkpoint_type,
                         schema_version,
                         Jsonb(payload),
+                        task_id,
+                        worker_id,
+                        fencing_token,
                     ),
                 ).fetchone()
+                if row is None:
+                    raise LeaseLost
         return self._serialize_checkpoint(row)
 
     def get_latest_checkpoint(
@@ -416,32 +423,37 @@ class PostgresTaskRepository:
             raise ValueError("fencing_token must be positive")
 
         with self._connection() as connection:
-            with connection.transaction():
-                current = connection.execute(
-                    """
-                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
-                    FROM agent_tasks
-                    WHERE id = %s
-                    FOR SHARE
-                    """,
-                    (task_id,),
-                ).fetchone()
-                self._require_live_lease(current, worker_id, fencing_token)
-                row = connection.execute(
-                    """
+            row = connection.execute(
+                """
+                SELECT task.id AS live_task_id, checkpoint.*
+                FROM agent_tasks AS task
+                LEFT JOIN LATERAL (
                     SELECT *
                     FROM agent_task_checkpoints
-                    WHERE task_id = %s
+                    WHERE task_id = task.id
                     ORDER BY attempt DESC, sequence DESC
                     LIMIT 1
-                    """,
-                    (task_id,),
-                ).fetchone()
-        return self._serialize_checkpoint(row) if row else None
+                ) AS checkpoint ON TRUE
+                WHERE task.id = %s
+                  AND task.state = 'RUNNING'
+                  AND task.lease_owner = %s
+                  AND task.fencing_token = %s
+                  AND task.lease_expires_at > clock_timestamp()
+                """,
+                (task_id, worker_id, fencing_token),
+            ).fetchone()
+        if row is None:
+            raise LeaseLost
+        if row["id"] is None:
+            return None
+        row.pop("live_task_id", None)
+        return self._serialize_checkpoint(row)
 
     @staticmethod
     def _serialize_checkpoint(row: dict[str, Any]) -> dict[str, Any]:
         result = dict(row)
+        if result.get("task_id") is not None:
+            result["task_id"] = str(result["task_id"])
         if result.get("created_at") is not None:
             result["created_at"] = result["created_at"].isoformat()
         return result
