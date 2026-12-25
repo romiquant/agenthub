@@ -23,7 +23,6 @@ services:
       JWT_SECRET: ${JWT_SECRET:-change-me-in-development-only}
       JWT_ALGORITHM: HS256
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      MEM0_TELEMETRY: ${MEM0_TELEMETRY:-false}
       MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-gpt-5-mini}
       MEM0_TELEMETRY: ${MEM0_TELEMETRY:-false}
       MEM0_HISTORY_DB_PATH: /data/mem0/history.db
