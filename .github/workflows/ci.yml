@@ -39,7 +39,16 @@ jobs:
       - name: Validate Docker Compose
         run: docker compose config --quiet
       - name: Unit and API tests
-        run: pytest -m "not integration"
+        run: pytest -m "not integration and not postgres"
+      - name: PostgreSQL advisory-lock tests
+        env:
+          RUN_POSTGRES_LOCK_TESTS: "1"
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: agenthub_test
+          POSTGRES_USER: agenthub
+          POSTGRES_PASSWORD: agenthub-test
+        run: pytest -m postgres
       - name: Optional Mem0 + pgvector integration
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
