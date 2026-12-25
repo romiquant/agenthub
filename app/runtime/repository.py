@@ -16,6 +16,14 @@ class TaskNotFound(Exception):
     """Raised when a task is absent or is not owned by the caller."""
 
 
+class LeaseLost(Exception):
+    """Raised when a Worker no longer owns a task lease."""
+
+
+class CancellationRequested(Exception):
+    """Raised when a Worker tries to finish normally after cancellation was requested."""
+
+
 class TaskRepository(Protocol):
     def create_task(
         self,
@@ -27,6 +35,24 @@ class TaskRepository(Protocol):
     def get_task(self, principal: Principal, task_id: UUID) -> dict[str, Any] | None: ...
 
     def cancel_task(self, principal: Principal, task_id: UUID) -> dict[str, Any]: ...
+
+
+class WorkerRepository(Protocol):
+    def claim_next(self, worker_id: str, lease_seconds: int) -> dict[str, Any] | None: ...
+
+    def heartbeat(
+        self, task_id: UUID, worker_id: str, fencing_token: int, lease_seconds: int
+    ) -> dict[str, Any]: ...
+
+    def finish_task(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        target_state: TaskStatus,
+        result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class PostgresTaskRepository:
@@ -168,6 +194,177 @@ class PostgresTaskRepository:
                     row = updated
         return self._serialize(row)
 
+    def claim_next(self, worker_id: str, lease_seconds: int) -> dict[str, Any] | None:
+        with self._connection() as connection:
+            with connection.transaction():
+                candidate = connection.execute(
+                    """
+                    SELECT *
+                    FROM agent_tasks
+                    WHERE state = 'PENDING' AND cancel_requested_at IS NULL
+                    ORDER BY created_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if candidate is None:
+                    return None
+
+                TaskStateMachine.assert_transition(
+                    candidate["state"],
+                    TaskStatus.RUNNING,
+                )
+                claimed = connection.execute(
+                    """
+                    UPDATE agent_tasks
+                    SET state = 'RUNNING',
+                        attempt = attempt + 1,
+                        version = version + 1,
+                        fencing_token = fencing_token + 1,
+                        lease_owner = %s,
+                        lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                        started_at = COALESCE(started_at, NOW()),
+                        updated_at = NOW()
+                    WHERE id = %s AND state = 'PENDING' AND version = %s
+                    RETURNING *
+                    """,
+                    (worker_id, lease_seconds, candidate["id"], candidate["version"]),
+                ).fetchone()
+                if claimed is None:
+                    # The selected row was locked, so this indicates an invariant violation.
+                    raise RuntimeError("Task claim lost its locked row")
+                self._insert_event(
+                    connection,
+                    claimed,
+                    event_type="TASK_CLAIMED",
+                    from_state=TaskStatus.PENDING.value,
+                    to_state=TaskStatus.RUNNING.value,
+                    payload={
+                        "worker_id": worker_id,
+                        "fencing_token": claimed["fencing_token"],
+                        "attempt": claimed["attempt"],
+                    },
+                )
+        return self._serialize(claimed)
+
+    def heartbeat(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        lease_seconds: int,
+    ) -> dict[str, Any]:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                UPDATE agent_tasks
+                SET lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    updated_at = NOW()
+                WHERE id = %s
+                  AND state = 'RUNNING'
+                  AND lease_owner = %s
+                  AND fencing_token = %s
+                  AND lease_expires_at > NOW()
+                RETURNING *
+                """,
+                (lease_seconds, task_id, worker_id, fencing_token),
+            ).fetchone()
+        if row is None:
+            raise LeaseLost
+        return self._serialize(row)
+
+    def finish_task(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        target_state: TaskStatus,
+        result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if target_state not in {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            raise ValueError("Worker can finish only with SUCCEEDED, FAILED or CANCELLED")
+
+        with self._connection() as connection:
+            with connection.transaction():
+                current = connection.execute(
+                    """
+                    SELECT *, lease_expires_at > NOW() AS lease_is_valid
+                    FROM agent_tasks
+                    WHERE id = %s
+                    FOR UPDATE
+                    """,
+                    (task_id,),
+                ).fetchone()
+                if current is None:
+                    raise LeaseLost
+                if (
+                    current["state"] != TaskStatus.RUNNING.value
+                    or current["lease_owner"] != worker_id
+                    or current["fencing_token"] != fencing_token
+                    or not current["lease_is_valid"]
+                ):
+                    raise LeaseLost
+
+                if target_state is TaskStatus.CANCELLED:
+                    if current["cancel_requested_at"] is None:
+                        raise ValueError("Worker cannot cancel a task without a cancel request")
+                elif current["cancel_requested_at"] is not None:
+                    raise CancellationRequested
+
+                TaskStateMachine.assert_transition(current["state"], target_state)
+                updated = connection.execute(
+                    """
+                    UPDATE agent_tasks
+                    SET state = %s,
+                        result = %s,
+                        error = %s,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        version = version + 1,
+                        updated_at = NOW(),
+                        finished_at = NOW()
+                    WHERE id = %s
+                      AND state = 'RUNNING'
+                      AND lease_owner = %s
+                      AND fencing_token = %s
+                      AND lease_expires_at > NOW()
+                    RETURNING *
+                    """,
+                    (
+                        target_state.value,
+                        Jsonb(result) if result is not None else None,
+                        Jsonb(error) if error is not None else None,
+                        task_id,
+                        worker_id,
+                        fencing_token,
+                    ),
+                ).fetchone()
+                if updated is None:
+                    raise LeaseLost
+
+                event_type = {
+                    TaskStatus.SUCCEEDED: "TASK_SUCCEEDED",
+                    TaskStatus.FAILED: "TASK_FAILED",
+                    TaskStatus.CANCELLED: "TASK_CANCELLED",
+                }[target_state]
+                self._insert_event(
+                    connection,
+                    updated,
+                    event_type=event_type,
+                    from_state=TaskStatus.RUNNING.value,
+                    to_state=target_state.value,
+                    payload={
+                        "worker_id": worker_id,
+                        "fencing_token": fencing_token,
+                    },
+                )
+        return self._serialize(updated)
+
     @staticmethod
     def _insert_event(
         connection: psycopg.Connection,
@@ -257,6 +454,126 @@ class InMemoryTaskRepository:
         with self._lock:
             row = self._rows.get((principal.tenant_id, principal.user_id, task_id))
             return dict(row) if row else None
+
+    def claim_next(self, worker_id: str, lease_seconds: int) -> dict[str, Any] | None:
+        from datetime import timedelta
+
+        with self._lock:
+            pending = [
+                row
+                for row in self._rows.values()
+                if row["state"] == TaskStatus.PENDING.value
+                and row["cancel_requested_at"] is None
+            ]
+            if not pending:
+                return None
+            row = min(pending, key=lambda item: (item["created_at"], item["id"]))
+            TaskStateMachine.assert_transition(row["state"], TaskStatus.RUNNING)
+            now = self._datetime.now(self._timezone.utc)
+            row["state"] = TaskStatus.RUNNING.value
+            row["attempt"] += 1
+            row["version"] += 1
+            row["fencing_token"] = row.get("fencing_token", 0) + 1
+            row["lease_owner"] = worker_id
+            row["lease_expires_at"] = (now + timedelta(seconds=lease_seconds)).isoformat()
+            row["started_at"] = row["started_at"] or now.isoformat()
+            row["updated_at"] = now.isoformat()
+            self.events.append(
+                {
+                    "task_id": row["id"],
+                    "event_type": "TASK_CLAIMED",
+                    "from_state": TaskStatus.PENDING.value,
+                    "to_state": TaskStatus.RUNNING.value,
+                    "task_version": row["version"],
+                    "worker_id": worker_id,
+                    "fencing_token": row["fencing_token"],
+                }
+            )
+            return dict(row)
+
+    def _validate_memory_lease(
+        self,
+        row: dict[str, Any] | None,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any]:
+        if row is None:
+            raise LeaseLost
+        expires_at = self._datetime.fromisoformat(row["lease_expires_at"])
+        if (
+            row["state"] != TaskStatus.RUNNING.value
+            or row["lease_owner"] != worker_id
+            or row["fencing_token"] != fencing_token
+            or expires_at <= self._datetime.now(self._timezone.utc)
+        ):
+            raise LeaseLost
+        return row
+
+    def heartbeat(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        lease_seconds: int,
+    ) -> dict[str, Any]:
+        from datetime import timedelta
+
+        with self._lock:
+            key = next((key for key in self._rows if key[2] == task_id), None)
+            row = self._rows.get(key) if key else None
+            self._validate_memory_lease(row, worker_id, fencing_token)
+            now = self._datetime.now(self._timezone.utc)
+            row["lease_expires_at"] = (now + timedelta(seconds=lease_seconds)).isoformat()
+            row["updated_at"] = now.isoformat()
+            return dict(row)
+
+    def finish_task(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        target_state: TaskStatus,
+        result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if target_state not in {
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            raise ValueError("Worker can finish only with SUCCEEDED, FAILED or CANCELLED")
+        with self._lock:
+            key = next((key for key in self._rows if key[2] == task_id), None)
+            row = self._rows.get(key) if key else None
+            self._validate_memory_lease(row, worker_id, fencing_token)
+            if target_state is TaskStatus.CANCELLED:
+                if row["cancel_requested_at"] is None:
+                    raise ValueError("Worker cannot cancel a task without a cancel request")
+            elif row["cancel_requested_at"] is not None:
+                raise CancellationRequested
+
+            TaskStateMachine.assert_transition(row["state"], target_state)
+            now = self._datetime.now(self._timezone.utc).isoformat()
+            row["state"] = target_state.value
+            row["result"] = result
+            row["error"] = error
+            row["lease_owner"] = None
+            row["lease_expires_at"] = None
+            row["version"] += 1
+            row["updated_at"] = now
+            row["finished_at"] = now
+            self.events.append(
+                {
+                    "task_id": row["id"],
+                    "event_type": f"TASK_{target_state.value}",
+                    "from_state": TaskStatus.RUNNING.value,
+                    "to_state": target_state.value,
+                    "task_version": row["version"],
+                    "worker_id": worker_id,
+                    "fencing_token": fencing_token,
+                }
+            )
+            return dict(row)
 
     def cancel_task(self, principal: Principal, task_id: UUID) -> dict[str, Any]:
         with self._lock:
