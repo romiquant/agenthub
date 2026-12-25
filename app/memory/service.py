@@ -35,7 +35,7 @@ class MemoryService:
     def _require_scoped_results(result: dict[str, Any], scope: str) -> dict[str, Any]:
         rows = result.get("results") if isinstance(result, dict) else None
         if not isinstance(rows, list):
-            raise RuntimeError("Memory provider returned an invalid result envelope")
+            raise TypeError("Memory provider returned an invalid result envelope")
         if any(not isinstance(row, dict) or row.get("user_id") != scope for row in rows):
             raise RuntimeError("Memory provider returned a record outside the requested scope")
         return result
