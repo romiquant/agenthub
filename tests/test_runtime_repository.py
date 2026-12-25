@@ -14,6 +14,11 @@ from app.runtime.repository import (
     PostgresTaskRepository,
 )
 from app.runtime.state import TaskStatus
+from app.runtime.tool_ledger import (
+    ToolCallConflict,
+    ToolExecutionLedger,
+    fingerprint_request,
+)
 
 
 pytestmark = [
@@ -33,6 +38,7 @@ def create_runtime_schema():
         migrations_dir / "002_agent_runtime.sql",
         migrations_dir / "003_worker_lease.sql",
         migrations_dir / "004_task_checkpoints.sql",
+        migrations_dir / "005_tool_execution_ledger.sql",
     ]
     connection_info = {
         "host": settings.postgres_host,
@@ -395,3 +401,201 @@ def test_postgres_stale_or_expired_worker_cannot_access_checkpoints():
         repository.get_latest_checkpoint(task_id, "checkpoint-worker", token)
 
     assert _event_count(task["id"]) == 2
+
+
+
+def _tool_ledger_count(task_id: str) -> int:
+    settings = get_settings()
+    with psycopg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        dbname=settings.postgres_db,
+        user=settings.postgres_user,
+        password=settings.postgres_password,
+    ) as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM agent_tool_executions WHERE task_id = %s",
+            (task_id,),
+        ).fetchone()
+    return row[0]
+
+
+def _begin_tool(ledger, task, claimed, *, request=None, worker="ledger-worker"):
+    payload = request or {"ticket": "create", "title": "Investigate lag"}
+    return ledger.begin_call(
+        UUID(task["id"]),
+        worker,
+        claimed["fencing_token"],
+        tool_call_id="node:create-ticket:call-0",
+        tool_name="jira.create_issue",
+        idempotency_key=f"agenthub:{task['id']}:create-ticket:0",
+        side_effect_class="NON_IDEMPOTENT_WRITE",
+        idempotency_supported=False,
+        request_fingerprint=fingerprint_request(payload),
+    )
+
+
+def test_postgres_tool_ledger_records_before_call_and_reuses_success():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    owner = Principal(tenant_id="runtime-ledger-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "create a ticket"})
+    claimed = repository.claim_next("ledger-worker", lease_seconds=30)
+    assert claimed is not None
+
+    first = _begin_tool(ledger, task, claimed)
+    assert first["decision"] == "EXECUTE"
+    assert first["record"]["status"] == "STARTED"
+    assert first["record"]["attempt"] == 1
+
+    completed = ledger.complete_call(
+        UUID(task["id"]),
+        "ledger-worker",
+        claimed["fencing_token"],
+        tool_call_id="node:create-ticket:call-0",
+        outcome="SUCCEEDED",
+        result={"issue_key": "OPS-123"},
+    )
+    assert completed["status"] == "SUCCEEDED"
+
+    replay = _begin_tool(ledger, task, claimed)
+    assert replay["decision"] == "CACHED_RESULT"
+    assert replay["record"]["result"] == {"issue_key": "OPS-123"}
+    assert _tool_ledger_count(task["id"]) == 1
+
+
+def test_postgres_tool_ledger_unknown_outcome_is_never_reissued():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    owner = Principal(tenant_id="runtime-ledger-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "create ticket"})
+    claimed = repository.claim_next("ledger-worker", lease_seconds=30)
+    assert claimed is not None
+
+    first = _begin_tool(ledger, task, claimed)
+    assert first["decision"] == "EXECUTE"
+    ledger.complete_call(
+        UUID(task["id"]),
+        "ledger-worker",
+        claimed["fencing_token"],
+        tool_call_id="node:create-ticket:call-0",
+        outcome="UNKNOWN",
+        error={"code": "UPSTREAM_TIMEOUT", "message": "Outcome could not be confirmed"},
+    )
+
+    retry = _begin_tool(ledger, task, claimed)
+    assert retry["decision"] == "RECONCILIATION_REQUIRED"
+    assert retry["record"]["status"] == "UNKNOWN"
+    assert _tool_ledger_count(task["id"]) == 1
+
+
+def test_postgres_interrupted_started_call_becomes_unknown_on_later_attempt():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    settings = get_settings()
+    owner = Principal(tenant_id="runtime-ledger-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "create ticket"})
+    first_lease = repository.claim_next("ledger-worker-a", lease_seconds=30)
+    assert first_lease is not None
+
+    first = _begin_tool(ledger, task, first_lease, worker="ledger-worker-a")
+    assert first["decision"] == "EXECUTE"
+
+    # Simulate the later lease claim. Automated expiry reclamation is deliberately
+    # not enabled yet; this direct update isolates the ledger's older-attempt rule.
+    with psycopg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        dbname=settings.postgres_db,
+        user=settings.postgres_user,
+        password=settings.postgres_password,
+    ) as connection:
+        connection.execute(
+            """
+            UPDATE agent_tasks
+            SET attempt = attempt + 1,
+                fencing_token = fencing_token + 1,
+                lease_owner = 'ledger-worker-b',
+                lease_expires_at = clock_timestamp() + INTERVAL '30 seconds'
+            WHERE id = %s
+            """,
+            (UUID(task["id"]),),
+        )
+
+    second_lease = {
+        "fencing_token": first_lease["fencing_token"] + 1,
+    }
+    next_attempt = _begin_tool(ledger, task, second_lease, worker="ledger-worker-b")
+    assert next_attempt["decision"] == "RECONCILIATION_REQUIRED"
+    assert next_attempt["record"]["status"] == "UNKNOWN"
+    assert next_attempt["record"]["attempt"] == 1
+    assert _tool_ledger_count(task["id"]) == 1
+
+
+def test_postgres_tool_ledger_rejects_reused_call_id_with_different_request():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    owner = Principal(tenant_id="runtime-ledger-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "create ticket"})
+    claimed = repository.claim_next("ledger-worker", lease_seconds=30)
+    assert claimed is not None
+
+    assert _begin_tool(ledger, task, claimed)["decision"] == "EXECUTE"
+    with pytest.raises(ToolCallConflict):
+        _begin_tool(
+            ledger,
+            task,
+            claimed,
+            request={"ticket": "delete", "id": "OPS-123"},
+        )
+    assert _tool_ledger_count(task["id"]) == 1
+
+
+def test_postgres_concurrent_tool_begin_authorizes_one_connector_call():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    owner = Principal(tenant_id="runtime-ledger-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "create ticket"})
+    claimed = repository.claim_next("ledger-worker", lease_seconds=30)
+    assert claimed is not None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        decisions = list(pool.map(lambda _: _begin_tool(ledger, task, claimed), range(4)))
+
+    assert [item["decision"] for item in decisions].count("EXECUTE") == 1
+    assert [item["decision"] for item in decisions].count("RECONCILIATION_REQUIRED") == 3
+    assert _tool_ledger_count(task["id"]) == 1
+
+
+def test_postgres_tool_ledger_rejects_expired_lease_completion():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    settings = get_settings()
+    owner = Principal(tenant_id="runtime-ledger-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "create ticket"})
+    claimed = repository.claim_next("ledger-worker", lease_seconds=30)
+    assert claimed is not None
+    assert _begin_tool(ledger, task, claimed)["decision"] == "EXECUTE"
+
+    with psycopg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        dbname=settings.postgres_db,
+        user=settings.postgres_user,
+        password=settings.postgres_password,
+    ) as connection:
+        connection.execute(
+            "UPDATE agent_tasks SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = %s",
+            (UUID(task["id"]),),
+        )
+
+    with pytest.raises(LeaseLost):
+        ledger.complete_call(
+            UUID(task["id"]),
+            "ledger-worker",
+            claimed["fencing_token"],
+            tool_call_id="node:create-ticket:call-0",
+            outcome="SUCCEEDED",
+            result={"issue_key": "OPS-123"},
+        )
+    assert _tool_ledger_count(task["id"]) == 1
