@@ -24,6 +24,7 @@ services:
       JWT_ALGORITHM: HS256
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-gpt-5-mini}
+      MEM0_CUSTOM_INSTRUCTIONS: ${MEM0_CUSTOM_INSTRUCTIONS:-}
       MEM0_TELEMETRY: ${MEM0_TELEMETRY:-false}
       MEM0_HISTORY_DB_PATH: /data/mem0/history.db
       POSTGRES_HOST: postgres
