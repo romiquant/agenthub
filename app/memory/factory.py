@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from app.config import Settings
+from app.config import DEFAULT_MEM0_CUSTOM_INSTRUCTIONS, Settings
 from app.memory.provider import Mem0Provider
 
 
@@ -17,6 +17,9 @@ def create_memory_provider(settings: Settings) -> Mem0Provider:
     history_path = Path(settings.mem0_history_db_path)
     history_path.parent.mkdir(parents=True, exist_ok=True)
 
+    custom_instructions = (
+        settings.mem0_custom_instructions.strip() or DEFAULT_MEM0_CUSTOM_INSTRUCTIONS
+    )
     config = {
         "llm": {
             "provider": "openai",
@@ -46,6 +49,6 @@ def create_memory_provider(settings: Settings) -> Mem0Provider:
             },
         },
         "history_db_path": settings.mem0_history_db_path,
-        "custom_instructions": settings.mem0_custom_instructions,
+        "custom_instructions": custom_instructions,
     }
     return Mem0Provider(Memory.from_config(config))
