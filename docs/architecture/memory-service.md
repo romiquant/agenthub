@@ -293,6 +293,8 @@ source 只表示调用方声明的来源引用，不代表 AgentHub 已验证来
 
 先执行 Get 和所有权校验，再调用 Mem0 Delete。未知 ID 与跨租户 ID 均返回 404。
 
+**删除语义限制：** Mem0 OSS 2.2.1 会从向量库移除当前记录，并在 SQLite History Store 中写入 `DELETE` 历史事件，其中包含删除前的记忆文本。因此这个接口保证记忆不再通过当前 Memory API 的 Get/Search/List 访问，但不等于从所有持久化介质彻底擦除。首版不提供 history 查询接口，因为 Mem0 History 记录没有可用于 API 租户授权的 user scope。彻底擦除和合规删除需要后续专门实现并测试。
+
 ### 8.7 健康检查
 
 - `GET /health/live`：进程存活检查，不依赖外部服务。
@@ -345,7 +347,7 @@ Memory Add 涉及模型推理和写入，首版不做无条件自动重试，避
 4. 按相同 scope 检索并读取；
 5. 使用另一个租户的 scope 确认不可读取；
 6. 更新并验证新内容；
-7. 删除并验证不再检索到。
+7. 删除并验证 Get/Search/List 均不再返回该记录。
 
 集成测试需要有效的模型 API Key，和普通单元测试分开运行。
 
@@ -398,6 +400,7 @@ Memory Service 稳定后，再考虑以下增量：
 - Memory Source：扩展来源任务、会话和消息引用，并评估重复记忆的多来源关联；
 - Memory Policy：写入重要性、敏感信息过滤和用户授权策略；
 - Conflict Resolver：处理事实更新、过期和冲突；
+- Hard Delete：设计可验证的完整擦除流程，覆盖向量记录与 Mem0 历史内容；
 - Retrieval Builder：按 Token Budget 组织记忆上下文；
 - Memory Evaluation：Recall@K、Precision@K、更新准确率；
 - 与 Agent Runtime 的 Context Manager 集成。
