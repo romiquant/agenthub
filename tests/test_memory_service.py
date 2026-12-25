@@ -291,6 +291,7 @@ def test_fact_upsert_requires_a_distributed_lock():
             "profile.language",
             "Go",
             {"type": "manual", "id": "manual-1"},
+            write_intent="explicit_user_request",
         )
 
 
