@@ -60,16 +60,16 @@ Example request:
 curl -X POST http://localhost:8000/api/v1/memories \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"I prefer Python for backend services."}],"source":{"type":"conversation","id":"conversation-123","message_id":"message-456"}}'
+  -d '{"messages":[{"role":"user","content":"Remember that I prefer Python for backend services."}],"write_intent":"explicit_user_request","memory_type":"semantic","source":{"type":"conversation","id":"conversation-123","message_id":"message-456"}}'
 ```
 
 API endpoints:
-- `POST /api/v1/memories`
+- `POST /api/v1/memories` (default recommendation returns `202 confirmation_required`; send `write_intent=explicit_user_request` only when the user directly asked to remember, or `user_confirmed=true` after a real confirmation action)
 - `POST /api/v1/memories/search`
 - `GET /api/v1/memories?limit=20`
 - `GET /api/v1/memories/{memory_id}`
 - `PATCH /api/v1/memories/{memory_id}` with `{"text":"..."}`
-- `PUT /api/v1/memories/facts/{fact_key}` with `{"text":"...","source":{"type":"task","id":"task-123"}}`
+- `PUT /api/v1/memories/facts/{fact_key}` with `{"text":"...","source":{"type":"task","id":"task-123"},"write_intent":"explicit_user_request"}`
 - `DELETE /api/v1/memories/{memory_id}`
 - `GET /health/live`, `GET /health/ready`
 
