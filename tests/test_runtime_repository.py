@@ -32,6 +32,7 @@ def create_runtime_schema():
     migrations = [
         migrations_dir / "002_agent_runtime.sql",
         migrations_dir / "003_worker_lease.sql",
+        migrations_dir / "004_task_checkpoints.sql",
     ]
     connection_info = {
         "host": settings.postgres_host,
@@ -299,3 +300,98 @@ def test_concurrent_workers_claim_distinct_pending_tasks():
     assert len({task["id"] for task in claimed_tasks}) == len(tasks)
     assert {task["attempt"] for task in claimed_tasks} == {1}
     assert {task["fencing_token"] for task in claimed_tasks} == {1}
+
+
+
+def test_postgres_worker_checkpoint_sequence_and_latest_snapshot():
+    repository = PostgresTaskRepository(get_settings())
+    owner = Principal(tenant_id="runtime-worker-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "checkpoint me"})
+    claimed = repository.claim_next("checkpoint-worker", lease_seconds=30)
+    assert claimed is not None
+    task_id = UUID(task["id"])
+    token = claimed["fencing_token"]
+
+    first = repository.save_checkpoint(
+        task_id,
+        "checkpoint-worker",
+        token,
+        "runtime_state",
+        1,
+        {"node": "plan", "completed": ["load_config"]},
+    )
+    second = repository.save_checkpoint(
+        task_id,
+        "checkpoint-worker",
+        token,
+        "runtime_state",
+        1,
+        {"node": "analyze", "completed": ["load_config", "query_metrics"]},
+    )
+
+    assert first["attempt"] == 1
+    assert first["sequence"] == 1
+    assert second["sequence"] == 2
+
+    latest = repository.get_latest_checkpoint(task_id, "checkpoint-worker", token)
+    assert latest is not None
+    assert latest["id"] == second["id"]
+    assert latest["task_id"] == str(task_id)
+    assert latest["payload"]["node"] == "analyze"
+
+
+def test_postgres_stale_or_expired_worker_cannot_access_checkpoints():
+    repository = PostgresTaskRepository(get_settings())
+    settings = get_settings()
+    owner = Principal(tenant_id="runtime-worker-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "expire checkpoint lease"})
+    claimed = repository.claim_next("checkpoint-worker", lease_seconds=30)
+    assert claimed is not None
+    task_id = UUID(task["id"])
+    token = claimed["fencing_token"]
+
+    with pytest.raises(LeaseLost):
+        repository.save_checkpoint(
+            task_id,
+            "checkpoint-worker",
+            token + 1,
+            "runtime_state",
+            1,
+            {"node": "stale"},
+        )
+
+    repository.save_checkpoint(
+        task_id,
+        "checkpoint-worker",
+        token,
+        "runtime_state",
+        1,
+        {"node": "latest-valid"},
+    )
+
+    with psycopg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        dbname=settings.postgres_db,
+        user=settings.postgres_user,
+        password=settings.postgres_password,
+    ) as connection:
+        connection.execute(
+            "UPDATE agent_tasks SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = %s",
+            (task_id,),
+        )
+
+    with pytest.raises(LeaseLost):
+        repository.save_checkpoint(
+            task_id,
+            "checkpoint-worker",
+            token,
+            "runtime_state",
+            1,
+            {"node": "expired"},
+        )
+
+    with pytest.raises(LeaseLost):
+        repository.get_latest_checkpoint(task_id, "checkpoint-worker", token)
+
+    assert _event_count(task["id"]) == 2
