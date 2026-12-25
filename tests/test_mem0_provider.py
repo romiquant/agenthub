@@ -46,6 +46,7 @@ def test_mem0_adapter_uses_oss_signatures():
     provider.update("memory-1", text="changed")
     provider.delete("memory-1")
     provider.close()
+    provider.close()  # close is idempotent
 
     assert raw.calls[0] == (
         "add",
