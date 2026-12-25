@@ -21,8 +21,8 @@ def test_submit_creates_pending_task_and_event():
 
     assert task["state"] == TaskStatus.PENDING.value
     assert task["version"] == 0
-    assert task["tenant_id"] == "tenant-a"
-    assert task["user_id"] == "alice"
+    assert "tenant_id" not in task
+    assert "user_id" not in task
     assert task["input"]["skill_id"] == "incident-investigation"
     assert repository.events == [
         {
