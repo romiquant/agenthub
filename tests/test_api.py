@@ -130,3 +130,25 @@ def test_api_rejects_client_supplied_identity_fields():
         assert response.status_code == 422
     finally:
         app.dependency_overrides.clear()
+
+
+
+def test_api_rejects_unrecognized_source_fields():
+    app.dependency_overrides[get_memory_service] = lambda: MemoryService(ApiFakeProvider())
+    client = TestClient(app)
+    try:
+        response = client.post(
+            "/api/v1/memories",
+            headers={"Authorization": f"Bearer {token_for()}"},
+            json={
+                "messages": [{"role": "user", "content": "hello"}],
+                "source": {
+                    "type": "conversation",
+                    "id": "conversation-1",
+                    "user_id": "another-user",
+                },
+            },
+        )
+        assert response.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
