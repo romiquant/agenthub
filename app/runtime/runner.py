@@ -65,6 +65,7 @@ class WorkerExecutionContext:
         cancel_requested: threading.Event,
         lease_lost: threading.Event,
         tool_ledger: ToolExecutionLedger | None = None,
+        memory_service: MemoryService | None = None,
     ):
         self._worker = worker
         self._worker_id = worker_id
