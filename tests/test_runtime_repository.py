@@ -40,6 +40,7 @@ def create_runtime_schema():
         migrations_dir / "004_task_checkpoints.sql",
         migrations_dir / "005_tool_execution_ledger.sql",
         migrations_dir / "006_task_recovery.sql",
+        migrations_dir / "007_knowledge_base.sql",
     ]
     connection_info = {
         "host": settings.postgres_host,

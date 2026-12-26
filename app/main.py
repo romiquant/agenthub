@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.auth import Principal, get_principal
 from app.config import get_settings
-from app.dependencies import get_memory_service, get_task_service
+from app.dependencies import get_knowledge_service, get_memory_service, get_task_service
 from app.memory.lock import FactLockUnavailable
 from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
 from app.memory.policy import MemoryConfirmationRequired, MemoryWriteRejected
@@ -16,6 +16,8 @@ from app.runtime.repository import TaskNotFound
 from app.runtime.schemas import TaskCreateRequest
 from app.runtime.service import TaskService
 from app.schemas import (
+    KnowledgeDocumentRequest,
+    KnowledgeSearchRequest,
     MemoryAddRequest,
     MemoryFactUpsertRequest,
     MemorySearchRequest,
@@ -40,6 +42,7 @@ async def lifespan(app: FastAPI):
         finally:
             get_memory_service.cache_clear()
             get_task_service.cache_clear()
+            get_knowledge_service.cache_clear()
             logger.info("stopping AgentHub Memory Service")
 
 
@@ -280,6 +283,92 @@ def delete_memory(
     except Exception:
         logger.exception("memory delete failed")
         raise HTTPException(status_code=502, detail="Memory provider failed") from None
+
+
+@app.post(f"{settings.api_prefix}/knowledge/documents", tags=["knowledge"])
+def ingest_document(
+    body: KnowledgeDocumentRequest,
+    principal: Principal = Depends(get_principal),
+    service=Depends(get_knowledge_service),
+):
+    from app.rag.service import CredentialContentRejected, KnowledgeError
+
+    try:
+        return service.ingest(
+            principal,
+            document_id=body.document_id,
+            title=body.title,
+            text=body.text,
+            visibility=body.visibility,
+            shared_with=body.shared_with,
+            groups=body.groups,
+        )
+    except CredentialContentRejected:
+        raise HTTPException(
+            status_code=422, detail="Document contains credential-like content"
+        ) from None
+    except KnowledgeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except Exception:
+        logger.exception("knowledge ingest failed")
+        raise HTTPException(status_code=503, detail="Knowledge service unavailable") from None
+
+
+@app.delete(f"{settings.api_prefix}/knowledge/documents/{{document_id}}", tags=["knowledge"])
+def delete_document(
+    document_id: str,
+    principal: Principal = Depends(get_principal),
+    service=Depends(get_knowledge_service),
+):
+    from app.rag.service import DocumentNotFound
+
+    try:
+        return service.delete_document(principal, document_id)
+    except DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Document not found") from None
+    except Exception:
+        logger.exception("knowledge delete failed")
+        raise HTTPException(status_code=503, detail="Knowledge service unavailable") from None
+
+
+@app.post(f"{settings.api_prefix}/knowledge/search", tags=["knowledge"])
+def search_knowledge(
+    body: KnowledgeSearchRequest,
+    principal: Principal = Depends(get_principal),
+    service=Depends(get_knowledge_service),
+):
+    try:
+        return service.search(
+            principal,
+            body.query,
+            limit=body.limit,
+            groups=body.groups,
+            mode=body.mode,
+            rerank=body.rerank,
+        )
+    except Exception:
+        logger.exception("knowledge search failed")
+        raise HTTPException(status_code=503, detail="Knowledge service unavailable") from None
+
+
+@app.post(f"{settings.api_prefix}/knowledge/answer", tags=["knowledge"])
+def answer_knowledge(
+    body: KnowledgeSearchRequest,
+    principal: Principal = Depends(get_principal),
+    service=Depends(get_knowledge_service),
+):
+    try:
+        return service.answer(
+            principal,
+            body.query,
+            limit=body.limit,
+            groups=body.groups,
+            mode=body.mode,
+            rerank=body.rerank,
+        )
+    except Exception:
+        logger.exception("knowledge answer failed")
+        raise HTTPException(status_code=503, detail="Knowledge service unavailable") from None
 
 
 @app.exception_handler(Exception)

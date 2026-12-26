@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     # Knowledge base / RAG
     rag_enabled: bool = True
     rag_embedding_mode: str = "auto"  # auto | hash | openai
-    rag_min_score: float = 0.05
+    rag_min_score: float = 0.18
 
     postgres_host: str = "localhost"
     postgres_port: int = 5432

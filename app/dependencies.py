@@ -21,3 +21,11 @@ def get_memory_service() -> MemoryService:
 @lru_cache
 def get_task_service() -> TaskService:
     return TaskService(PostgresTaskRepository(get_settings()))
+
+
+@lru_cache
+def get_knowledge_service():
+    from app.rag.factory import create_knowledge_service
+
+    return create_knowledge_service(get_settings())
+
