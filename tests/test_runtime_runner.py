@@ -4,6 +4,7 @@ from uuid import UUID
 import pytest
 
 from app.auth import Principal
+from app.memory.policy import MemoryConfirmationRequired
 from app.runtime.repository import InMemoryTaskRepository, LeaseLost
 from app.runtime.runner import (
     TaskHandlerRegistry,
@@ -140,3 +141,128 @@ def test_worker_loop_requires_heartbeat_interval_shorter_than_lease():
     _, _, _, worker = create_runtime()
     with pytest.raises(ValueError, match="shorter than the Worker lease"):
         WorkerLoop(worker, TaskHandlerRegistry(), "runner-a", heartbeat_interval=30)
+
+
+class FakeRuntimeMemoryService:
+    def __init__(self):
+        self.calls = []
+
+    def search(self, principal, query, limit):
+        self.calls.append(("search", principal, query, limit))
+        return {"results": [{"memory": "Uses Python"}]}
+
+    def upsert_fact(
+        self,
+        principal,
+        fact_key,
+        text,
+        source,
+        *,
+        write_intent,
+        user_confirmed,
+        memory_type,
+    ):
+        self.calls.append(
+            (
+                "upsert",
+                principal,
+                fact_key,
+                text,
+                source,
+                write_intent,
+                user_confirmed,
+                memory_type,
+            )
+        )
+        if write_intent == "runtime_recommendation" and not user_confirmed:
+            raise MemoryConfirmationRequired(memory_type)
+        return {"action": "created", "memory": {"memory": text}}
+
+
+def test_worker_context_uses_task_identity_for_memory_access():
+    _, tasks, principal, worker = create_runtime()
+    tasks.submit(principal, "skill_execution", {"prompt": "use memory"})
+    memory = FakeRuntimeMemoryService()
+    handlers = TaskHandlerRegistry()
+
+    def handler(task, context):
+        found = context.search_memories("backend language", limit=3)
+        saved = context.remember_fact_from_user_request(
+            fact_key="profile.backend_language",
+            text="Uses Go",
+            source={"type": "task", "id": task["id"]},
+        )
+        return {"found": found, "saved": saved}
+
+    handlers.register("skill_execution", handler)
+    outcome = WorkerLoop(
+        worker,
+        handlers,
+        "runner-memory",
+        heartbeat_interval=0.05,
+        memory_service=memory,
+    ).run_once()
+
+    assert outcome["status"] == "succeeded"
+    assert memory.calls[0] == ("search", principal, "backend language", 3)
+    assert memory.calls[1][0:2] == ("upsert", principal)
+    assert memory.calls[1][5:] == (
+        "explicit_user_request",
+        False,
+        "semantic",
+    )
+
+
+def test_worker_context_never_treats_runtime_recommendation_as_consent():
+    _, tasks, principal, worker = create_runtime()
+    tasks.submit(principal, "skill_execution", {"prompt": "infer preference"})
+    memory = FakeRuntimeMemoryService()
+    handlers = TaskHandlerRegistry()
+
+    def handler(task, context):
+        return {
+            "proposal": context.propose_memory_fact(
+                fact_key="profile.backend_language",
+                text="May prefer Rust",
+                source={"type": "task", "id": task["id"]},
+            )
+        }
+
+    handlers.register("skill_execution", handler)
+    outcome = WorkerLoop(
+        worker,
+        handlers,
+        "runner-memory",
+        heartbeat_interval=0.05,
+        memory_service=memory,
+    ).run_once()
+
+    assert outcome["status"] == "succeeded"
+    assert outcome["task"]["result"]["proposal"] == {
+        "status": "confirmation_required",
+        "reason": "runtime_recommendation_requires_user_confirmation",
+        "memory_type": "semantic",
+    }
+    assert memory.calls[0][0:2] == ("upsert", principal)
+    assert memory.calls[0][5:7] == ("runtime_recommendation", False)
+
+
+def test_worker_memory_access_requires_configured_service():
+    _, tasks, principal, worker = create_runtime()
+    tasks.submit(principal, "skill_execution", {"prompt": "memory"})
+    handlers = TaskHandlerRegistry()
+
+    def handler(_task, context):
+        context.search_memories("anything")
+
+    handlers.register("skill_execution", handler)
+    outcome = WorkerLoop(
+        worker,
+        handlers,
+        "runner-no-memory",
+        heartbeat_interval=0.05,
+    ).run_once()
+
+    assert outcome["status"] == "failed"
+    assert outcome["error"]["code"] == "TASK_HANDLER_FAILED"
+    assert outcome["error"]["error_type"] == "RuntimeError"
