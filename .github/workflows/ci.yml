@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: agenthub_test
+          POSTGRES_USER: agenthub
+          POSTGRES_PASSWORD: agenthub-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agenthub -d agenthub_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check app tests
+      - name: Validate Docker Compose
+        run: docker compose config --quiet
+      - name: Unit and API tests
+        run: pytest -m "not integration and not postgres"
+      - name: PostgreSQL advisory-lock tests
+        env:
+          RUN_POSTGRES_LOCK_TESTS: "1"
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: agenthub_test
+          POSTGRES_USER: agenthub
+          POSTGRES_PASSWORD: agenthub-test
+        run: pytest -m postgres
+      - name: Optional Mem0 + pgvector integration
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          RUN_MEM0_INTEGRATION: "1"
+          MEM0_TELEMETRY: "false"
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: agenthub_test
+          POSTGRES_USER: agenthub
+          POSTGRES_PASSWORD: agenthub-test
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "SKIPPED: configure the OPENAI_API_KEY repository secret to run the real Mem0 integration test." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pytest -m integration

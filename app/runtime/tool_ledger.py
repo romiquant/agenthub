@@ -1,0 +1,401 @@
+import hashlib
+import json
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, Literal
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from app.config import Settings
+from app.memory.policy import contains_credential_like_content
+from app.runtime.repository import LeaseLost
+
+
+SideEffectClass = Literal["READ_ONLY", "IDEMPOTENT_WRITE", "NON_IDEMPOTENT_WRITE"]
+ToolOutcome = Literal["SUCCEEDED", "FAILED", "UNKNOWN"]
+
+_SIDE_EFFECT_CLASSES = {"READ_ONLY", "IDEMPOTENT_WRITE", "NON_IDEMPOTENT_WRITE"}
+_OUTCOMES = {"SUCCEEDED", "FAILED", "UNKNOWN"}
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ToolCallConflict(Exception):
+    """Raised when a stable tool_call_id is reused for different call semantics."""
+
+
+class ToolCallNotFound(Exception):
+    """Raised when the requested tool execution ledger record does not exist."""
+
+
+def fingerprint_request(payload: dict[str, Any]) -> str:
+    """Return a stable SHA-256 fingerprint without persisting raw request arguments."""
+    if not isinstance(payload, dict):
+        raise ValueError("tool request must be a JSON object")
+    try:
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("tool request must be valid JSON") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_persisted_payload(
+    label: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    if payload is None:
+        return
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    try:
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be valid JSON") from exc
+    if len(encoded) > 1_048_576:
+        raise ValueError(f"{label} must not exceed 1 MiB")
+
+    credential_fields = {
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "password",
+        "passwd",
+        "client_secret",
+        "private_key",
+        "authorization",
+        "secret",
+    }
+
+    def inspect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized_key = str(key).lower().replace("-", "_")
+                if normalized_key in credential_fields:
+                    raise ValueError(f"{label} must not contain credential fields")
+                inspect(child)
+        elif isinstance(value, list):
+            for child in value:
+                inspect(child)
+        elif isinstance(value, str) and contains_credential_like_content(value):
+            raise ValueError(f"{label} contains credential-like content")
+
+    inspect(payload)
+
+
+class ToolExecutionLedger:
+    """PostgreSQL-backed write-ahead ledger for side-effecting Connector calls."""
+
+    def __init__(self, settings: Settings):
+        self._connection_info = {
+            "host": settings.postgres_host,
+            "port": settings.postgres_port,
+            "dbname": settings.postgres_db,
+            "user": settings.postgres_user,
+            "password": settings.postgres_password,
+            "connect_timeout": 5,
+            "row_factory": dict_row,
+        }
+
+    @contextmanager
+    def _connection(self) -> Iterator[psycopg.Connection]:
+        with psycopg.connect(**self._connection_info) as connection:
+            yield connection
+
+    @staticmethod
+    def _validate_identity(worker_id: str, fencing_token: int) -> None:
+        if not worker_id or len(worker_id) > 128:
+            raise ValueError("worker_id must contain 1 to 128 characters")
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+
+    @staticmethod
+    def _validate_call(
+        *,
+        tool_call_id: str,
+        tool_name: str,
+        idempotency_key: str,
+        side_effect_class: str,
+        request_fingerprint: str,
+    ) -> None:
+        if not tool_call_id or len(tool_call_id) > 256:
+            raise ValueError("tool_call_id must contain 1 to 256 characters")
+        if not tool_name or len(tool_name) > 256:
+            raise ValueError("tool_name must contain 1 to 256 characters")
+        if not idempotency_key or len(idempotency_key) > 512:
+            raise ValueError("idempotency_key must contain 1 to 512 characters")
+        if side_effect_class not in _SIDE_EFFECT_CLASSES:
+            raise ValueError("invalid side_effect_class")
+        if not _FINGERPRINT_RE.fullmatch(request_fingerprint):
+            raise ValueError("request_fingerprint must be a lowercase SHA-256 hex digest")
+
+    @staticmethod
+    def _require_live_task_lease(
+        task: dict[str, Any] | None,
+        worker_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any]:
+        if (
+            task is None
+            or task.get("state") != "RUNNING"
+            or task.get("lease_owner") != worker_id
+            or task.get("fencing_token") != fencing_token
+            or not task.get("lease_is_valid")
+        ):
+            raise LeaseLost
+        return task
+
+    @staticmethod
+    def _serialize(row: dict[str, Any]) -> dict[str, Any]:
+        result = dict(row)
+        result["id"] = str(result["id"])
+        result["task_id"] = str(result["task_id"])
+        for field in ("started_at", "updated_at", "finished_at"):
+            if result.get(field) is not None:
+                result[field] = result[field].isoformat()
+        return result
+
+    def begin_call(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        tool_call_id: str,
+        tool_name: str,
+        idempotency_key: str,
+        side_effect_class: SideEffectClass,
+        idempotency_supported: bool,
+        request_fingerprint: str,
+    ) -> dict[str, Any]:
+        """Persist STARTED before the connector call; only EXECUTE authorizes dispatch."""
+        self._validate_identity(worker_id, fencing_token)
+        self._validate_call(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            side_effect_class=side_effect_class,
+            request_fingerprint=request_fingerprint,
+        )
+
+        with self._connection() as connection:
+            with connection.transaction():
+                task = connection.execute(
+                    """
+                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
+                    FROM agent_tasks
+                    WHERE id = %s
+                    FOR UPDATE
+                    """,
+                    (task_id,),
+                ).fetchone()
+                task = self._require_live_task_lease(task, worker_id, fencing_token)
+
+                row = connection.execute(
+                    """
+                    SELECT *
+                    FROM agent_tool_executions
+                    WHERE task_id = %s AND tool_call_id = %s
+                    FOR UPDATE
+                    """,
+                    (task_id, tool_call_id),
+                ).fetchone()
+
+                if row is None:
+                    same_key = connection.execute(
+                        """
+                        SELECT tool_call_id
+                        FROM agent_tool_executions
+                        WHERE task_id = %s AND idempotency_key = %s
+                        """,
+                        (task_id, idempotency_key),
+                    ).fetchone()
+                    if same_key is not None:
+                        raise ToolCallConflict("idempotency_key is already assigned to another tool_call_id")
+
+                    row = connection.execute(
+                        """
+                        INSERT INTO agent_tool_executions (
+                            task_id, tenant_id, user_id, tool_call_id, tool_name,
+                            idempotency_key, side_effect_class, idempotency_supported,
+                            request_fingerprint, status, attempt, worker_id, fencing_token
+                        )
+                        SELECT
+                            task.id, task.tenant_id, task.user_id, %s, %s,
+                            %s, %s, %s, %s, 'STARTED', task.attempt, %s, %s
+                        FROM agent_tasks AS task
+                        WHERE task.id = %s
+                          AND task.state = 'RUNNING'
+                          AND task.lease_owner = %s
+                          AND task.fencing_token = %s
+                          AND task.lease_expires_at > clock_timestamp()
+                        RETURNING *
+                        """,
+                        (
+                            tool_call_id,
+                            tool_name,
+                            idempotency_key,
+                            side_effect_class,
+                            idempotency_supported,
+                            request_fingerprint,
+                            worker_id,
+                            fencing_token,
+                            task_id,
+                            worker_id,
+                            fencing_token,
+                        ),
+                    ).fetchone()
+                    if row is None:
+                        raise LeaseLost
+                    return {"decision": "EXECUTE", "record": self._serialize(row)}
+
+                expected = {
+                    "tool_name": tool_name,
+                    "idempotency_key": idempotency_key,
+                    "side_effect_class": side_effect_class,
+                    "idempotency_supported": idempotency_supported,
+                    "request_fingerprint": request_fingerprint,
+                }
+                if any(row.get(key) != value for key, value in expected.items()):
+                    raise ToolCallConflict(
+                        "tool_call_id was reused with different call metadata or request payload"
+                    )
+
+                if row["status"] == "SUCCEEDED":
+                    return {
+                        "decision": "CACHED_RESULT",
+                        "record": self._serialize(row),
+                    }
+
+                if row["status"] == "STARTED" and row["attempt"] < task["attempt"]:
+                    row = connection.execute(
+                        """
+                        UPDATE agent_tool_executions
+                        SET status = 'UNKNOWN',
+                            error = %s,
+                            updated_at = clock_timestamp(),
+                            finished_at = clock_timestamp()
+                        WHERE id = %s AND status = 'STARTED'
+                        RETURNING *
+                        """,
+                        (
+                            Jsonb(
+                                {
+                                    "code": "PREVIOUS_ATTEMPT_LOST",
+                                    "message": "Previous Worker attempt ended without a durable tool outcome",
+                                }
+                            ),
+                            row["id"],
+                        ),
+                    ).fetchone()
+
+                # STARTED in this attempt, FAILED, or UNKNOWN must be reconciled;
+                # this method never retries a side effect automatically.
+                return {
+                    "decision": "RECONCILIATION_REQUIRED",
+                    "record": self._serialize(row),
+                }
+
+    def complete_call(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        tool_call_id: str,
+        outcome: ToolOutcome,
+        result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a connector outcome only while the originating Worker still owns the lease."""
+        self._validate_identity(worker_id, fencing_token)
+        if not tool_call_id or len(tool_call_id) > 256:
+            raise ValueError("tool_call_id must contain 1 to 256 characters")
+        if outcome not in _OUTCOMES:
+            raise ValueError("outcome must be SUCCEEDED, FAILED, or UNKNOWN")
+        _validate_persisted_payload("result", result)
+        _validate_persisted_payload("error", error)
+
+        with self._connection() as connection:
+            with connection.transaction():
+                task = connection.execute(
+                    """
+                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
+                    FROM agent_tasks
+                    WHERE id = %s
+                    FOR UPDATE
+                    """,
+                    (task_id,),
+                ).fetchone()
+                self._require_live_task_lease(task, worker_id, fencing_token)
+
+                record = connection.execute(
+                    """
+                    SELECT *
+                    FROM agent_tool_executions
+                    WHERE task_id = %s AND tool_call_id = %s
+                    FOR UPDATE
+                    """,
+                    (task_id, tool_call_id),
+                ).fetchone()
+                if record is None:
+                    raise ToolCallNotFound
+                if (
+                    record["status"] != "STARTED"
+                    or record["attempt"] != task["attempt"]
+                    or record["worker_id"] != worker_id
+                    or record["fencing_token"] != fencing_token
+                ):
+                    raise LeaseLost
+
+                updated = connection.execute(
+                    """
+                    UPDATE agent_tool_executions
+                    SET status = %s,
+                        result = %s,
+                        error = %s,
+                        updated_at = clock_timestamp(),
+                        finished_at = clock_timestamp()
+                    WHERE id = %s
+                      AND status = 'STARTED'
+                      AND worker_id = %s
+                      AND fencing_token = %s
+                      AND EXISTS (
+                          SELECT 1
+                          FROM agent_tasks AS task
+                          WHERE task.id = %s
+                            AND task.state = 'RUNNING'
+                            AND task.lease_owner = %s
+                            AND task.fencing_token = %s
+                            AND task.lease_expires_at > clock_timestamp()
+                      )
+                    RETURNING *
+                    """,
+                    (
+                        outcome,
+                        Jsonb(result) if result is not None else None,
+                        Jsonb(error) if error is not None else None,
+                        record["id"],
+                        worker_id,
+                        fencing_token,
+                        task_id,
+                        worker_id,
+                        fencing_token,
+                    ),
+                ).fetchone()
+                if updated is None:
+                    raise LeaseLost
+        return self._serialize(updated)
