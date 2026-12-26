@@ -97,3 +97,26 @@ Not implemented:
 - No automatic expired-task recovery.
 
 The WorkerLoop is currently an internal, test-covered component. It must not be deployed against real user tasks until a real handler is registered and its Connector operations use the Tool Execution Ledger.
+
+## 10. Per-task workspace isolation
+
+Each claimed task attempt receives its own directory under
+`WORKER_WORKSPACE_DIR` (default: `<system-temp>/agenthub-workspaces`),
+named `<task_id>-attempt-<n>-<random>` with `0700` permissions. Handlers
+access it through `context.workspace`; `workspace.resolve()` rejects
+absolute paths, `..` traversal and symlink escapes. The directory is
+removed in a `finally` block after the handler ends — success, failure,
+cancellation, retry and lease loss all clean up — so files left by task A
+are never visible to task B on the same Worker process. Cleanup failures
+are logged and never mask the task outcome.
+
+The workspace is ephemeral: a recovered attempt gets a fresh directory.
+Durable state remains the checkpoint; artifacts that must survive have to
+be persisted to the database or object storage before the handler returns,
+never left only in local files.
+
+This is filesystem hygiene for trusted handler code, not a sandbox. Code
+running inside the Worker process can still bypass it; executing untrusted
+code (generated code, third-party MCP servers, shell tools) requires a
+separate sandbox layer (see `sandbox.md`). In Docker Compose the workspace
+root is a size-capped tmpfs, wiped on container restart.

@@ -197,11 +197,13 @@ context 154.5 tokens). These numbers validate
 pipeline correctness and relative configuration quality; they do not
 measure production model quality.
 
+- Per-task-attempt workspace isolation: each attempt gets a private `0700` directory, path traversal and symlink escapes are rejected, and the directory is always removed after the handler ends so files never leak between tasks on one Worker.
+
 ## Tests
 
 ```bash
 pip install -e ".[dev,agent-langgraph]"  # extra optional; tests skip without it
-pytest -m "not integration and not postgres"   # 197 tests, no API key needed
+pytest -m "not integration and not postgres"   # 202 tests, no API key needed
 ruff check app tests
 python -m app.eval --check                     # offline evaluation gate
 ```

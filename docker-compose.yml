@@ -89,8 +89,13 @@ services:
       EMBEDDING_DIMS: ${EMBEDDING_DIMS:-1536}
       WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-60}
       WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-10}
+      WORKER_WORKSPACE_DIR: /tmp/agenthub-workspaces
     volumes:
       - mem0_history:/data/mem0
+    # Per-task workspaces live on tmpfs: fast, size-capped, and wiped on
+    # container restart so no task files survive into another task.
+    tmpfs:
+      - /tmp/agenthub-workspaces:size=256m,mode=0700
     depends_on:
       postgres:
         condition: service_healthy

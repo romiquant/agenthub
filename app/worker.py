@@ -17,6 +17,7 @@ from app.connectors.factory import create_connector_runtime
 from app.runtime.repository import PostgresTaskRepository
 from app.runtime.runner import RetryPolicy, TaskHandlerRegistry, WorkerLoop
 from app.runtime.tool_ledger import ToolExecutionLedger
+from app.runtime.workspace import WorkspaceManager
 from app.runtime.worker import WorkerService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -69,6 +70,7 @@ def build_worker_loop(settings: Settings) -> tuple[WorkerLoop, object]:
             max_delay_seconds=settings.retry_max_delay_seconds,
         ),
         recovery_backoff_seconds=settings.worker_recovery_backoff_seconds,
+        workspace_manager=WorkspaceManager(settings.worker_workspace_dir or None),
     )
     return loop, connector_runtime
 

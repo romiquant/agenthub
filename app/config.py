@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     worker_heartbeat_seconds: float = 10.0
     worker_poll_seconds: float = 1.0
     worker_recovery_backoff_seconds: float = 2.0
+    # Root for per-task-attempt workspaces; empty = system temp dir.
+    worker_workspace_dir: str = ""
     retry_base_delay_seconds: float = 5.0
     retry_max_delay_seconds: float = 300.0
 

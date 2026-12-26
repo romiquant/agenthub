@@ -17,6 +17,7 @@ from app.runtime.tool_ledger import (
     fingerprint_request,
 )
 from app.runtime.state import TaskStatus
+from app.runtime.workspace import TaskWorkspace, WorkspaceManager
 from app.runtime.worker import WorkerService
 
 
@@ -106,6 +107,7 @@ class WorkerExecutionContext:
         tool_ledger: ToolExecutionLedger | None = None,
         memory_service: MemoryService | None = None,
         resume_checkpoint: dict[str, Any] | None = None,
+        workspace: TaskWorkspace | None = None,
     ):
         self._worker = worker
         self._worker_id = worker_id
@@ -117,6 +119,19 @@ class WorkerExecutionContext:
         self._tool_ledger = tool_ledger
         self._memory_service = memory_service
         self.resume_checkpoint = resume_checkpoint
+        self._workspace = workspace
+
+    @property
+    def workspace(self) -> TaskWorkspace:
+        """This attempt's isolated directory; removed after the handler ends.
+
+        Ephemeral by design: a recovered attempt gets a fresh directory, so
+        artifacts that must survive belong in the database or object
+        storage, never only in local files.
+        """
+        if self._workspace is None:
+            raise RuntimeError("Task workspace is not configured for this Worker")
+        return self._workspace
 
     @property
     def resume_state(self) -> dict[str, Any] | None:
@@ -344,6 +359,7 @@ class WorkerLoop:
         memory_service: MemoryService | None = None,
         retry_policy: RetryPolicy | None = None,
         recovery_backoff_seconds: float = 0.0,
+        workspace_manager: WorkspaceManager | None = None,
     ):
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker_id must contain 1 to 128 characters")
@@ -357,6 +373,7 @@ class WorkerLoop:
         self._memory_service = memory_service
         self._retry_policy = retry_policy or RetryPolicy()
         self._recovery_backoff_seconds = recovery_backoff_seconds
+        self._workspace_manager = workspace_manager or WorkspaceManager()
         self._logger = logging.getLogger("agenthub.runtime.worker")
 
     def _heartbeat_loop(
@@ -472,6 +489,16 @@ class WorkerLoop:
                 )
             except LeaseLost:
                 return {"status": "lease_lost", "task_id": str(task_id)}
+        try:
+            workspace = self._workspace_manager.create(
+                task_id, int(task.get("attempt", 1))
+            )
+        except Exception:
+            self._logger.warning("task workspace creation failed", exc_info=True)
+            try:
+                return self._fail(task_id, fencing_token, "WORKSPACE_UNAVAILABLE")
+            except (CancellationRequested, LeaseLost):
+                return {"status": "lease_lost", "task_id": str(task_id)}
         context = WorkerExecutionContext(
             self._worker,
             self._worker_id,
@@ -481,6 +508,7 @@ class WorkerLoop:
             self._tool_ledger,
             self._memory_service,
             resume_checkpoint=resume_checkpoint,
+            workspace=workspace,
         )
         heartbeat.start()
 
@@ -495,6 +523,10 @@ class WorkerLoop:
             handler_error = exc
         finally:
             self._stop_heartbeat(stop_heartbeat, heartbeat, lease_lost)
+            # Always remove the attempt workspace, whatever the outcome
+            # (success, failure, cancellation, retry, lease loss), so files
+            # never leak into the next task on this Worker.
+            workspace.cleanup()
 
         if lease_lost.is_set():
             return {"status": "lease_lost", "task_id": str(task_id)}
