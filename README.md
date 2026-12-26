@@ -2,56 +2,108 @@
 
 **An Extensible Agent Platform for Work**
 
-AgentHub connects external systems through **Connectors**, packages professional capabilities as **Skills**, and executes long-running work through a reliable **Agent Runtime**.
+AgentHub connects external systems through **Connectors**, packages
+professional capabilities as **Skills**, and executes long-running work
+through a reliable, recoverable **Agent Runtime** with long-term memory,
+hybrid-retrieval knowledge, MCP tool access, and an offline evaluation
+gate.
 
-## Current implementation: Memory Service + Runtime Task Lifecycle
+## What is implemented
 
-The current development milestone is the long-term Memory Service:
-- FastAPI API for add, semantic search, list, get, update, delete, and deterministic fact-key upsert.
-- Mem0 OSS 2.2.1 adapter behind a provider protocol.
-- Optional source references stored in Mem0 metadata (`conversation`, `task`, `connector`, or `manual`).
-- Mem0 anonymous telemetry disabled by default.
-- JWT-derived tenant/user scope; clients cannot choose their own memory namespace.
-- PostgreSQL + pgvector for vector memories, with a persistent SQLite history volume managed by Mem0.
-- Deterministic Memory Policy for write intent, user confirmation, memory type, task-local rejection, and common credential-pattern blocking.
-- Runtime task lifecycle API: submit, get, and cancel with PostgreSQL-backed task/event persistence.
-- Internal Worker primitives: atomic pending-task claim, heartbeat, fencing-token-guarded completion/cancellation, append-only task checkpoints, and a single-task WorkerLoop with explicit handler registry.
-- Checkpoints are bound to the current Worker lease, sequence-numbered per attempt, JSON-validated, limited to 1 MiB, and screened for common credential patterns.
-- Tool Execution Ledger records a logical tool call before dispatch, deduplicates by stable tool_call_id/idempotency key, caches successful outcomes, and blocks automatic re-execution when the outcome is UNKNOWN. Persisted result/error objects are size-limited and screened for common credential fields/patterns.
-- Connector Runtime provides typed Tool definitions, explicit registration, Skill tool-name and READ/WRITE/ADMIN permission checks, Pydantic argument validation, and Tool Ledger-controlled dispatch.
-- Initial GitHub Connector is read-only (`github.get_repository`, `github.get_file`), fixed to api.github.com, restricted by a server-side repository allow-list, bounded by timeout/response size, and does not expose raw HTTP or write operations.
-- Unit, API, adapter-contract, PostgreSQL lock/task repository, and opt-in Mem0 integration tests.
+- **Multi-agent execution** — Planner → Executor → Reviewer roles, each
+  constrained by Pydantic structured-output schemas. Plans may only use
+  allow-listed tools; reviewer rejection triggers a bounded revision
+  round. First Skill: `code_analysis` (reads allow-listed GitHub
+  repositories and produces a reviewed, evidence-cited report), plus a
+  generic `agent_execution` Skill. LLM provider abstraction:
+  OpenAI-compatible endpoint in production, deterministic fake provider
+  offline (`LLM_MODE=auto|openai|fake`), so the full chain runs without
+  an API key.
+- **Durable runtime & recovery** — PostgreSQL task state machine, Worker
+  lease + fencing token, append-only checkpoints after planning / every
+  tool observation / every review, expired-lease reclamation with
+  backoff, checkpoint resume on the next attempt, retryable-failure
+  scheduling with exponential backoff and `max_attempts`, cooperative
+  cancellation. Worker process: `python -m app.worker` (compose
+  `worker` service).
+- **Tool governance** — Connector Runtime with typed tool definitions,
+  Skill allow-list, READ/WRITE/ADMIN permission classes and argument
+  validation. Every dispatch goes through the Tool Execution Ledger:
+  write-ahead record, idempotency-key deduplication, cached results, and
+  UNKNOWN outcomes that are never blindly re-executed — they resolve only
+  through an audited reconciliation hook.
+- **Long-term memory** — Mem0 OSS + pgvector behind a provider protocol;
+  tenant/user scope derived from verified JWT claims; deterministic
+  write policy (explicit request vs. model recommendation requiring
+  confirmation vs. task-local rejection); credential-pattern blocking;
+  fact-key upsert serialized with a PostgreSQL advisory lock.
+- **Hybrid RAG knowledge base** — document ingest/chunking, ACL
+  (private / tenant / shared / groups, cross-tenant always denied),
+  BM25 + vector recall fused with reciprocal rank fusion, reranking
+  (offline lexical reranker, optional cross-encoder), citation
+  provenance, and no-answer refusal below a relevance threshold.
+  Embedding providers: OpenAI-compatible or deterministic offline hash.
+  Storage: PostgreSQL/pgvector or in-memory.
+- **MCP** — server core (JSON-RPC `initialize`, `tools/list`,
+  `tools/call`, stdio transport via `python -m app.mcp`) exposing
+  Connector tools through the same permission + ledger path, bound to a
+  claimed task lease; client (stdio + HTTP) and adapter that register
+  external MCP tools into the Connector Registry with dynamically
+  generated argument models.
+- **Evaluation** — bundled labeled dataset (22 documents, 30 queries,
+  4 out-of-scope queries, 10 agent tasks) and `python -m app.eval`
+  producing JSON + Markdown reports; `--check` is a CI quality gate.
 
-The Memory Service design is in [Memory Service Technical Design](docs/architecture/memory-service.md); its write gates are in [Memory Write Policy](docs/architecture/memory-write-policy.md). The current task state machine, persistence model, and API contract are in [Agent Runtime Task Lifecycle](docs/architecture/agent-runtime.md). Worker ownership, lease renewal, and fencing are specified in [Worker Lease and Fencing](docs/architecture/worker-lease.md); checkpoint storage and its recovery boundary are in [Task Checkpoint Design](docs/architecture/task-checkpoints.md); external side-effect tracking is specified in [Tool Execution Ledger](docs/architecture/tool-execution-ledger.md). The Worker polling/handler contract is described in [Worker Process](docs/architecture/worker-process.md). Connector registration, authorization, Tool routing, and GitHub read-only access are described in [Connector Runtime](docs/architecture/connector-runtime.md).
-
-### Architecture
+## Architecture
 
 ```text
 Client -- Bearer JWT (sub + tenant_id) --> FastAPI
-  --> MemoryService (derives opaque tenant/user scope)
-  --> MemoryProvider protocol
-  --> Mem0 OSS Memory
-  --> PostgreSQL + pgvector
-  --> SQLite history store
+  |-- Memory API ------> MemoryService --> Mem0 --> PostgreSQL + pgvector
+  |-- Knowledge API ---> KnowledgeService (BM25 + vector + RRF + rerank)
+  |                      --> PostgreSQL knowledge_chunks (pgvector + tsvector)
+  `-- Task API --------> PostgreSQL agent_tasks (durable, leased)
 
-Task API -- Bearer JWT --> TaskService --> PostgreSQL (agent_tasks + agent_task_events)
+Worker (python -m app.worker)
+  claim (lease+fencing) -> Planner -> Executor -> Reviewer
+       |                       | tool calls
+       |                       v
+       |                 ToolRouter (allow-list + permission)
+       |                       -> Tool Execution Ledger -> Connectors (GitHub, MCP)
+       |-- checkpoints after plan / observation / review (resume on recovery)
+       |-- memory reads via policy gate, knowledge via ACL search
+       `-- heartbeat, expired-lease reclamation, retry backoff
+
+MCP client --stdio JSON-RPC--> python -m app.mcp --(task lease)--> ToolRouter
+External MCP server <--client/adapter-- Connector Registry
 ```
 
-Mem0 is the memory engine, not the authorization boundary. AgentHub derives the Mem0 user scope from verified JWT claims. Single-record get/update/delete operations verify record ownership before returning or mutating data.
+Design documents: [agent execution & recovery](docs/architecture/agent-execution.md),
+[memory service](docs/architecture/memory-service.md),
+[memory write policy](docs/architecture/memory-write-policy.md),
+[runtime lifecycle](docs/architecture/agent-runtime.md),
+[worker lease](docs/architecture/worker-lease.md),
+[checkpoints](docs/architecture/task-checkpoints.md),
+[tool ledger](docs/architecture/tool-execution-ledger.md),
+[connector runtime](docs/architecture/connector-runtime.md),
+[RAG](docs/architecture/rag.md), [MCP](docs/architecture/mcp.md).
 
-## Run locally
+## Quick start
 
-Requirements: Python 3.12+, Docker Compose, and an OpenAI API key for the Mem0 LLM and embedding model. To enable GitHub read-only tools, configure `GITHUB_ALLOWED_REPOSITORIES` (comma-separated `owner/repo` values); `GITHUB_TOKEN` is optional for public repositories and should be supplied through `.env` for authenticated API access.
+Requirements: Python 3.12+, Docker Compose. An OpenAI API key enables
+real LLM/embedding/Mem0 providers; without one the platform runs in
+offline deterministic mode (fake LLM, hash embeddings; memory service
+disabled in the Worker).
 
 ```bash
 cp .env.example .env
-# Set OPENAI_API_KEY and replace JWT_SECRET / POSTGRES_PASSWORD.
-docker compose up --build
+# Replace JWT_SECRET / POSTGRES_PASSWORD; optionally set OPENAI_API_KEY
+# and GITHUB_ALLOWED_REPOSITORIES (comma-separated owner/repo allow-list).
+docker compose up --build   # postgres + api + worker
 ```
 
 API docs: http://localhost:8000/docs
 
-Create a development JWT (for local development only):
+Create a development JWT (local development only):
 
 ```python
 import time, jwt
@@ -62,85 +114,102 @@ print(jwt.encode(
 ))
 ```
 
-Example request:
+Submit a code-analysis task (executed asynchronously by the Worker):
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/memories \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"Remember that I prefer Python for backend services."}],"write_intent":"explicit_user_request","memory_type":"semantic","source":{"type":"conversation","id":"conversation-123","message_id":"message-456"}}'
+curl -X POST http://localhost:8000/api/v1/tasks \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"task_type":"code_analysis","input":{"goal":"Analyze the repo",
+       "repository":"romiquant/agenthub","paths":["README.md"]}}'
+# then GET /api/v1/tasks/{task_id} until state=SUCCEEDED
 ```
 
-API endpoints:
-
-Memory:
-- `POST /api/v1/memories` (default recommendation returns `202 confirmation_required`; send `write_intent=explicit_user_request` only when the user directly asked to remember, or `user_confirmed=true` after a real confirmation action)
-- `POST /api/v1/memories/search`
-- `GET /api/v1/memories?limit=20`
-- `GET /api/v1/memories/{memory_id}`
-- `PATCH /api/v1/memories/{memory_id}` with `{"text":"..."}`
-- `PUT /api/v1/memories/facts/{fact_key}` with `{"text":"...","source":{"type":"task","id":"task-123"},"write_intent":"explicit_user_request"}`
-- `DELETE /api/v1/memories/{memory_id}`
-- `GET /health/live`, `GET /health/ready`
-
-Runtime tasks:
-- `POST /api/v1/tasks` (returns HTTP 202 and a durable PENDING task)
-- `GET /api/v1/tasks/{task_id}`
-- `POST /api/v1/tasks/{task_id}/cancel`
-
-## Database migrations
-
-For a new Docker Compose database volume, the initialization scripts create the vector extension and Runtime task tables automatically. For an existing PostgreSQL volume, initialization scripts are not re-run; apply the Runtime migration explicitly:
+Ingest and search knowledge:
 
 ```bash
-docker compose exec -T postgres psql -U agenthub -d agenthub \
-  < migrations/002_agent_runtime.sql
-docker compose exec -T postgres psql -U agenthub -d agenthub \
-  < migrations/003_worker_lease.sql
-docker compose exec -T postgres psql -U agenthub -d agenthub \
-  < migrations/004_task_checkpoints.sql
-docker compose exec -T postgres psql -U agenthub -d agenthub \
-  < migrations/005_tool_execution_ledger.sql
+curl -X POST http://localhost:8000/api/v1/knowledge/documents \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"document_id":"runbook","title":"Runbook","text":"...","visibility":"tenant"}'
+curl -X POST http://localhost:8000/api/v1/knowledge/answer \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":"how does lease fencing work"}'
 ```
 
-The task API persists requests and supports status lookup and cancellation. The internal Worker service can claim PENDING tasks, renew leases, perform fenced terminal updates, and persist/read append-only checkpoints under the active lease. A synchronous WorkerLoop and explicit handler registry are implemented, but no production Worker process/entrypoint is deployed and no real Skill handler is registered yet. Expired-lease reassignment, checkpoint restore, Skill execution, and automatic retry/recovery are not implemented. The Tool Execution Ledger refuses blind re-execution for unresolved calls; Connector dispatch and external reconciliation are still future work. Claimed tasks can remain RUNNING after a Worker disappears.
+### API surface
+
+- Memory: `POST /api/v1/memories`, `POST /api/v1/memories/search`,
+  `GET /api/v1/memories`, `GET|PATCH|DELETE /api/v1/memories/{id}`,
+  `PUT /api/v1/memories/facts/{fact_key}`
+- Knowledge: `POST /api/v1/knowledge/documents`,
+  `DELETE /api/v1/knowledge/documents/{id}`,
+  `POST /api/v1/knowledge/search`, `POST /api/v1/knowledge/answer`
+- Tasks: `POST /api/v1/tasks` (202, durable PENDING; optional
+  `max_attempts`), `GET /api/v1/tasks/{id}`,
+  `POST /api/v1/tasks/{id}/cancel`
+- Health: `GET /health/live`, `GET /health/ready`
+
+### Database migrations
+
+New compose volumes apply `migrations/001`–`007` automatically. For an
+existing volume, apply new migrations explicitly in order, e.g.:
+
+```bash
+for f in migrations/00{2,3,4,5,6,7}_*.sql; do
+  docker compose exec -T postgres psql -U agenthub -d agenthub < "$f"
+done
+```
+
+## Evaluation results (offline, actually run)
+
+`python -m app.eval --check` on the bundled dataset with deterministic
+offline providers (hash embeddings, fake LLM, fixture GitHub connector).
+Full report: [docs/benchmarks/REPORT.md](docs/benchmarks/REPORT.md).
+
+| Config | Recall@1 | Recall@5 | MRR |
+|---|---|---|---|
+| vector | 0.8278 | 0.8278 | 0.8667 |
+| lexical BM25 | 0.7944 | 0.8222 | 0.8333 |
+| hybrid | 0.8278 | 0.8556 | 0.8667 |
+| hybrid + rerank | 0.8278 | 0.8556 | 0.8667 |
+
+Primary-citation accuracy 1.0, citation precision 0.6667,
+out-of-scope refusal rate 1.0. Agent tasks: success rate 1.0,
+tool-sequence exact-match 1.0 (10 tasks). These numbers validate
+pipeline correctness and relative configuration quality; they do not
+measure production model quality.
 
 ## Tests
 
-Unit and API tests do not require an OpenAI key:
-
 ```bash
 pip install -e ".[dev]"
-pytest
+pytest -m "not integration and not postgres"   # 183 tests, no API key needed
+ruff check app tests
+python -m app.eval --check                     # offline evaluation gate
 ```
 
-The real Mem0 + PostgreSQL + pgvector integration test is opt-in and incurs model API usage:
+PostgreSQL-backed tests (repository, ledger, recovery, knowledge store
+semantics) run in CI against pgvector; locally:
+`RUN_POSTGRES_LOCK_TESTS=1 pytest -m postgres`. The real Mem0
+integration test is opt-in: `RUN_MEM0_INTEGRATION=1 pytest -m integration`.
 
-```bash
-# Start PostgreSQL first, configure .env, then:
-RUN_MEM0_INTEGRATION=1 pytest -m integration
-```
+## Security boundaries and limitations
 
-## Security and known limitations
-
-- Development JWT signing is not a production identity provider. Configure strong secrets, issuer/audience validation, and key rotation for production.
-- Do not commit `.env`, API keys, database passwords, or real user data.
-- Tenant/user identity comes from verified JWT claims. Never accept client-supplied identity as the memory scope.
-- The Mem0 SDK is pinned because its OSS and hosted Platform APIs differ.
-- Mem0 OSS 2.2.1's default extraction path is ADD-only; automatic superseding of conflicting facts is not assumed. Use explicit update for a known memory ID, or `PUT /api/v1/memories/facts/{fact_key}` when the caller has a stable fact key. This upsert is serialized with a PostgreSQL advisory lock per tenant/user + fact key; it does not infer keys or resolve arbitrary natural-language conflicts.
-- Fact keys are caller-defined stable identifiers (for example `profile.backend_language`). A fact key is unique within one tenant/user scope, not globally.
-- Source metadata is a caller-supplied reference, not cryptographic proof that the external source exists or was verified.
-- DELETE removes the active vector record so it disappears from Get/Search/List, but Mem0 OSS records a DELETE event with the previous text in its SQLite history store. This is not full physical erasure; a separate hard-delete workflow is required before claiming compliance-grade deletion.
-- Mem0 anonymous telemetry is disabled by default; set `MEM0_TELEMETRY=true` explicitly to opt in.
-- The service currently uses Mem0's synchronous SDK through synchronous FastAPI handlers.
-- PostgreSQL and Mem0 history use separate persistent stores. The first deployment targets a single API instance; SQLite history sharing across multiple API replicas is not claimed.
-- The integration test requires PostgreSQL + pgvector and a valid model API key.
-- This is an early personal project, not a production-ready service.
-
-## Roadmap
-
-1. Complete Memory Service behavior and real Mem0 + pgvector integration.
-2. Register the first real Skill handler and connect its Connector calls through the Tool Execution Ledger.
-3. Package/deploy the WorkerLoop process and add external reconciliation for UNKNOWN outcomes before checkpoint-aware recovery.
-4. Add memory retrieval context budgeting and stronger provenance/deletion policy.
-5. Register the first Code Analysis Skill handler and route its GitHub reads through Connector Runtime.
+- Identity comes only from verified JWT claims; clients cannot choose
+  tenant/user scope for memory, tasks or knowledge.
+- Skills run with READ tool permission by default. Granting WRITE/ADMIN
+  is a deployment decision, never a task-input decision. Retrieved
+  content and tool results are treated as untrusted data.
+- UNKNOWN tool outcomes are never auto-retried; reconciliation records
+  its resolution source for audit.
+- Development JWT signing is not a production identity provider;
+  configure strong secrets, issuer/audience validation and key rotation.
+- Mem0 OSS extraction is ADD-only; conflicting-fact superseding is not
+  assumed (use fact-key upsert). Memory DELETE removes the active vector
+  record but Mem0 history retains an event — not compliance-grade
+  erasure. Single API instance is targeted because Mem0 history is
+  SQLite-backed.
+- The fake LLM and hash embeddings are deterministic stand-ins for
+  offline execution/evaluation, not quality substitutes for real models.
+- PostgreSQL knowledge-store and runtime paths are covered by
+  postgres-marked tests in CI; they were not run against a live
+  PostgreSQL in every development environment.
