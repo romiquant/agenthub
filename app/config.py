@@ -61,6 +61,19 @@ class Settings(BaseSettings):
     worker_recovery_backoff_seconds: float = 2.0
     # Root for per-task-attempt workspaces; empty = system temp dir.
     worker_workspace_dir: str = ""
+
+    # Sandbox for untrusted code execution (bubblewrap namespaces).
+    # Enabled by default and fail-closed when bubblewrap is missing;
+    # disabling is an explicit local-development escape hatch only.
+    sandbox_enabled: bool = True
+    sandbox_timeout_seconds: float = 10.0
+    sandbox_cpu_seconds: int = 5
+    sandbox_memory_mb: int = 512
+    sandbox_file_size_mb: int = 16
+    sandbox_max_processes: int = 64
+    sandbox_output_bytes: int = 65536
+    # Deployment decision: grant Skills the WRITE code-execution tool.
+    agent_allow_code_execution: bool = False
     retry_base_delay_seconds: float = 5.0
     retry_max_delay_seconds: float = 300.0
 

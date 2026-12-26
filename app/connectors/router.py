@@ -46,7 +46,12 @@ class ToolRouter:
             raise ToolInputInvalid("Tool arguments do not match the registered input schema") from exc
 
         task = worker_context.task
+        try:
+            workspace_path = worker_context.workspace.path
+        except (AttributeError, RuntimeError):
+            workspace_path = None
         execution_context = ConnectorExecutionContext(
+            workspace_path=workspace_path,
             task_id=worker_context.task_id,
             tenant_id=task["tenant_id"],
             user_id=task["user_id"],

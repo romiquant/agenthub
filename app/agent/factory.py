@@ -38,9 +38,22 @@ def create_agent_runtime(
     knowledge_service=None,
     llm: LLMProvider | None = None,
 ) -> AgentRuntime:
+    definitions = connector_runtime.registry.list_tools()
+    # Read-only Skills by default: WRITE tools (e.g. sandboxed code
+    # execution) join the allow-list only by explicit deployment decision.
     allowed_tools = {
-        definition.name for definition in connector_runtime.registry.list_tools()
+        definition.name
+        for definition in definitions
+        if definition.permission == ToolPermission.READ
     }
+    allowed_permissions = {ToolPermission.READ}
+    if settings.agent_allow_code_execution:
+        allowed_tools |= {
+            definition.name
+            for definition in definitions
+            if definition.permission == ToolPermission.WRITE
+        }
+        allowed_permissions.add(ToolPermission.WRITE)
     engine = settings.agent_engine.lower()
     if engine == "langgraph":
         try:
@@ -62,7 +75,7 @@ def create_agent_runtime(
         allowed_tools=allowed_tools,
         # Skills run read-only by default; write tools require an explicit
         # deployment decision, never a task-input decision.
-        allowed_permissions={ToolPermission.READ},
+        allowed_permissions=allowed_permissions,
         knowledge_service=knowledge_service,
         max_steps=settings.agent_max_steps,
         context_budget=ContextBudget(

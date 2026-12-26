@@ -199,11 +199,13 @@ measure production model quality.
 
 - Per-task-attempt workspace isolation: each attempt gets a private `0700` directory, path traversal and symlink escapes are rejected, and the directory is always removed after the handler ends so files never leak between tasks on one Worker.
 
+- Sandboxed code execution: `code.execute_python` runs untrusted Python in bubblewrap namespaces (workspace-only writable bind, no network, cleared environment, rlimits, timeout process-group kill, capped output), WRITE-gated out of read-only Skills and fail-closed when bubblewrap is unavailable. See `docs/architecture/sandbox.md`.
+
 ## Tests
 
 ```bash
 pip install -e ".[dev,agent-langgraph]"  # extra optional; tests skip without it
-pytest -m "not integration and not postgres"   # 202 tests, no API key needed
+pytest -m "not integration and not postgres"   # 210 tests, no API key needed
 ruff check app tests
 python -m app.eval --check                     # offline evaluation gate
 ```

@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 
 from app.config import Settings
+from app.connectors.code_execution import CodeExecutionConnector
 from app.connectors.github import GitHubConnector
+from app.runtime.sandbox import BubblewrapSandboxExecutor, SandboxLimits
 from app.connectors.registry import ConnectorRegistry
 
 
@@ -34,5 +36,20 @@ def create_connector_runtime(settings: Settings) -> ConnectorRuntime:
         )
         github.register(registry)
         connectors.append(github)
+
+    sandbox = BubblewrapSandboxExecutor(
+        enabled=settings.sandbox_enabled,
+        limits=SandboxLimits(
+            timeout_seconds=settings.sandbox_timeout_seconds,
+            cpu_seconds=settings.sandbox_cpu_seconds,
+            memory_mb=settings.sandbox_memory_mb,
+            file_size_mb=settings.sandbox_file_size_mb,
+            max_processes=settings.sandbox_max_processes,
+            output_bytes=settings.sandbox_output_bytes,
+        ),
+    )
+    code_connector = CodeExecutionConnector(sandbox)
+    code_connector.register(registry)
+    connectors.append(code_connector)
 
     return ConnectorRuntime(registry=registry, connectors=connectors)

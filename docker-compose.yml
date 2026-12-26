@@ -90,12 +90,21 @@ services:
       WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-60}
       WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-10}
       WORKER_WORKSPACE_DIR: /tmp/agenthub-workspaces
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      AGENT_ALLOW_CODE_EXECUTION: ${AGENT_ALLOW_CODE_EXECUTION:-false}
     volumes:
       - mem0_history:/data/mem0
     # Per-task workspaces live on tmpfs: fast, size-capped, and wiped on
     # container restart so no task files survive into another task.
     tmpfs:
       - /tmp/agenthub-workspaces:size=256m,mode=0700
+    # bubblewrap needs user namespaces. Preferred: host sysctl
+    # kernel.unprivileged_userns_clone=1 plus a seccomp profile that allows
+    # clone/unshare. seccomp=unconfined below is the pragmatic fallback and
+    # widens the container syscall surface; do NOT use privileged: true,
+    # which would defeat the sandbox boundary entirely.
+    security_opt:
+      - seccomp=unconfined
     depends_on:
       postgres:
         condition: service_healthy

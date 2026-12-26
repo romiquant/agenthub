@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -42,6 +43,7 @@ class ConnectorExecutionContext:
     attempt: int
     worker_id: str
     fencing_token: int
+    workspace_path: Path | None = None
 
 
 class ToolExecutor(Protocol):
