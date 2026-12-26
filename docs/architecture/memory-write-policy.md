@@ -62,9 +62,17 @@ It carries the same write intent, confirmation, and memory type fields. It is ap
 
 It does not infer keys, classify arbitrary prose, or resolve semantic conflicts by itself.
 
-## 5. Runtime integration contract (planned)
+## 5. Runtime integration
 
-When Agent Runtime is implemented, it should make the write decision before invoking Memory Service:
+The Worker execution context now exposes three policy-aware operations:
+
+- `search_memories(query, limit)`: derives the memory scope from the claimed task's persisted `tenant_id` and `user_id`.
+- `remember_fact_from_user_request(...)`: deterministic fact upsert for a trusted handler that has identified an explicit user request.
+- `propose_memory_fact(...)`: submits an unconfirmed runtime recommendation and returns `confirmation_required` without writing it.
+
+The worker does not accept tenant/user identity from task input. It builds the authenticated Memory Service principal from the identity columns on the claimed task row. These methods call `ensure_active()` before and after Memory Service operations so a cancelled task or a worker that has lost its lease cannot continue using the context for subsequent memory operations. This does not roll back a memory write that completed just before lease loss; Memory writes are external side effects and should be designed to be idempotent using stable fact keys.
+
+When a Skill/Agent handler uses these methods, it must make the write decision before invoking Memory Service:
 
 1. Keep intermediate reasoning, tool outputs, temporary status, and pending execution data in task state/checkpoints.
 2. Produce a candidate memory only when it is likely to be useful beyond the current task.
