@@ -21,6 +21,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9", "ruff>=0.7,<1"]
+# Optional LangGraph orchestration engine (AGENT_ENGINE=langgraph).
+# Core install does not depend on it; governance layers are shared.
+agent-langgraph = ["langgraph>=0.2,<2"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]

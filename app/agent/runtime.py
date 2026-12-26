@@ -112,6 +112,17 @@ def _state_block(state: dict[str, Any]) -> str:
 
 
 class AgentRuntime:
+    """Native orchestration engine (hand-written Planner/Executor/Reviewer).
+
+    The LangGraph engine subclasses this and replaces only the control
+    flow; every governance-relevant step (structured-output validation,
+    tool allow-list, ledger dispatch, memory gate, context budget,
+    checkpointing) is shared code, so the two engines cannot drift apart
+    semantically.
+    """
+
+    engine_name = "native"
+
     def __init__(
         self,
         *,
@@ -150,8 +161,11 @@ class AgentRuntime:
         except ValidationError as exc:
             raise RetryableTaskError("LLM_STRUCTURED_OUTPUT_INVALID") from exc
 
-    # -- main entry -----------------------------------------------------
-    def run(self, task: dict[str, Any], context: WorkerExecutionContext) -> dict[str, Any]:
+    # -- shared orchestration steps (native + LangGraph engines) -------
+    def _initial_state(
+        self, task: dict[str, Any], context: WorkerExecutionContext
+    ) -> dict[str, Any]:
+        """Load goal, resume state and budgeted context for one attempt."""
         task_input = task.get("input") or {}
         goal = str(
             task_input.get("goal")
@@ -160,113 +174,142 @@ class AgentRuntime:
             or ""
         )
         resume = context.resume_state or {}
-        observations: list[dict[str, Any]] = list(resume.get("observations") or [])
-        tool_calls: list[dict[str, Any]] = list(resume.get("tool_calls") or [])
-
         memory_context, memory_usage = self._load_memory(context, goal, resume)
         knowledge, knowledge_usage = self._load_knowledge(task, goal, resume)
-        context_usage: dict[str, Any] = {
-            "budget": self._context_budget.describe(),
-            "memory": memory_usage,
-            "knowledge": knowledge_usage,
-            "observations": None,
-            "total_used_tokens": memory_usage["used_tokens"]
-            + knowledge_usage["used_tokens"],
+        return {
+            "task_input": task_input,
+            "goal": goal,
+            "resume": resume,
+            "observations": list(resume.get("observations") or []),
+            "tool_calls": list(resume.get("tool_calls") or []),
+            "memory_context": memory_context,
+            "knowledge": knowledge,
+            "context_usage": {
+                "budget": self._context_budget.describe(),
+                "memory": memory_usage,
+                "knowledge": knowledge_usage,
+                "observations": None,
+                "total_used_tokens": memory_usage["used_tokens"]
+                + knowledge_usage["used_tokens"],
+            },
+            "review_issues": list(resume.get("review_issues") or []),
         }
 
+    def _make_plan(
+        self,
+        state: dict[str, Any],
+        context: WorkerExecutionContext,
+    ) -> Plan:
+        """Return the resumed plan, or ask the Planner and checkpoint it."""
+        resume = state["resume"]
         if resume.get("plan"):
-            plan = Plan.model_validate(resume["plan"])
-        else:
-            plan = self._call_role(
-                _PLANNER_SYSTEM,
-                {
-                    "goal": goal,
-                    "task_input": task_input,
-                    "allowed_tools": sorted(self._allowed_tools),
-                    "memory_context": memory_context,
-                    "knowledge_citations": knowledge["citations"],
-                },
-                Plan,
-            )
-            self._validate_plan(plan)
-            self._checkpoint(
-                context,
-                "planned",
-                plan,
-                observations,
-                tool_calls,
-                knowledge,
-                memory_context=memory_context,
-                context_usage=context_usage,
-            )
+            return Plan.model_validate(resume["plan"])
+        plan = self._call_role(
+            _PLANNER_SYSTEM,
+            {
+                "goal": state["goal"],
+                "task_input": state["task_input"],
+                "allowed_tools": sorted(self._allowed_tools),
+                "memory_context": state["memory_context"],
+                "knowledge_citations": state["knowledge"]["citations"],
+            },
+            Plan,
+        )
+        self._validate_plan(plan)
+        self._checkpoint(
+            context,
+            "planned",
+            plan,
+            state["observations"],
+            state["tool_calls"],
+            state["knowledge"],
+            memory_context=state["memory_context"],
+            context_usage=state["context_usage"],
+        )
+        return plan
 
-        final_answer: FinalAnswer | None = None
-        review: Review | None = None
-        review_issues: list[str] = list(resume.get("review_issues") or [])
+    def _review_answer(
+        self,
+        state: dict[str, Any],
+        plan: Plan,
+        final_answer: FinalAnswer,
+        context: WorkerExecutionContext,
+        review_round: int,
+    ) -> Review:
+        review_observations, _ = self._observations_for_context(
+            state["observations"]
+        )
+        review = self._call_role(
+            _REVIEWER_SYSTEM,
+            {
+                "goal": state["goal"],
+                "plan": plan.model_dump(),
+                "observations": review_observations,
+                "final_answer": final_answer.model_dump(),
+            },
+            Review,
+        )
+        self._checkpoint(
+            context,
+            "reviewed",
+            plan,
+            state["observations"],
+            state["tool_calls"],
+            state["knowledge"],
+            memory_context=state["memory_context"],
+            context_usage=state["context_usage"],
+            review=review,
+            review_round=review_round,
+        )
+        return review
 
-        for round_index in range(self._max_review_rounds + 1):
-            final_answer = self._execute(
-                task=task,
-                context=context,
-                goal=goal,
-                task_input=task_input,
-                plan=plan,
-                observations=observations,
-                tool_calls=tool_calls,
-                knowledge=knowledge,
-                review_issues=review_issues,
-                context_usage=context_usage,
-                memory_context=memory_context,
-            )
-            review_observations, _ = self._observations_for_context(observations)
-            review = self._call_role(
-                _REVIEWER_SYSTEM,
-                {
-                    "goal": goal,
-                    "plan": plan.model_dump(),
-                    "observations": review_observations,
-                    "final_answer": final_answer.model_dump(),
-                },
-                Review,
-            )
-            self._checkpoint(
-                context,
-                "reviewed",
-                plan,
-                observations,
-                tool_calls,
-                knowledge,
-                memory_context=memory_context,
-                context_usage=context_usage,
-                review=review,
-                review_round=round_index,
-            )
-            if review.approved:
-                break
-            review_issues = review.issues
-            if round_index >= self._max_review_rounds:
-                break
-
-        assert final_answer is not None and review is not None
+    def _build_result(
+        self,
+        state: dict[str, Any],
+        plan: Plan,
+        final_answer: FinalAnswer,
+        review: Review,
+        context: WorkerExecutionContext,
+    ) -> dict[str, Any]:
         return {
-            "goal": goal,
+            "goal": state["goal"],
             "summary": final_answer.summary,
             "findings": final_answer.findings,
             "evidence": [item.model_dump() for item in final_answer.evidence],
-            "citations": knowledge["citations"],
+            "citations": state["knowledge"]["citations"],
             "plan": plan.model_dump(),
-            "tool_calls": tool_calls,
+            "tool_calls": state["tool_calls"],
             "observations": [
                 {"step_id": item["step_id"], "tool_name": item["tool_name"]}
-                for item in observations
+                for item in state["observations"]
             ],
             "review": review.model_dump(),
-            "memory_context_count": len(memory_context),
-            "context_usage": context_usage,
+            "memory_context_count": len(state["memory_context"]),
+            "context_usage": state["context_usage"],
+            "engine": self.engine_name,
             "resumed": context.is_resumed,
             "attempt": context.attempt,
             "llm_provider": getattr(self._llm, "name", "unknown"),
         }
+
+    # -- main entry (native engine) --------------------------------------
+    def run(self, task: dict[str, Any], context: WorkerExecutionContext) -> dict[str, Any]:
+        state = self._initial_state(task, context)
+        plan = self._make_plan(state, context)
+
+        final_answer: FinalAnswer | None = None
+        review: Review | None = None
+        for round_index in range(self._max_review_rounds + 1):
+            final_answer = self._execute(task=task, context=context, state=state, plan=plan)
+            review = self._review_answer(
+                state, plan, final_answer, context, round_index
+            )
+            if review.approved or round_index >= self._max_review_rounds:
+                break
+            state["review_issues"] = review.issues
+
+        assert final_answer is not None and review is not None
+        return self._build_result(state, plan, final_answer, review, context)
 
     def _validate_plan(self, plan: Plan) -> None:
         seen: set[str] = set()
@@ -277,98 +320,115 @@ class AgentRuntime:
             if step.tool_name is not None and step.tool_name not in self._allowed_tools:
                 raise RetryableTaskError("PLAN_TOOL_NOT_ALLOWED")
 
+    def _executor_step(
+        self,
+        *,
+        context: WorkerExecutionContext,
+        state: dict[str, Any],
+        plan: Plan,
+    ) -> FinalAnswer | None:
+        """One Executor decision. Returns the final answer, or None after
+        dispatching (or deduplicating) one tool call and checkpointing it.
+
+        Shared verbatim by the native loop and the LangGraph executor
+        node, so ledger/idempotency/UNKNOWN semantics cannot diverge.
+        """
+        observations = state["observations"]
+        tool_calls = state["tool_calls"]
+        knowledge = state["knowledge"]
+        context_usage = state["context_usage"]
+        context.ensure_active()
+        context_observations, observations_usage = self._observations_for_context(
+            observations
+        )
+        context_usage["observations"] = observations_usage
+        context_usage["total_used_tokens"] = (
+            context_usage["memory"]["used_tokens"]
+            + context_usage["knowledge"]["used_tokens"]
+            + observations_usage["used_tokens"]
+        )
+        decision = self._call_role(
+            _EXECUTOR_SYSTEM,
+            {
+                "goal": state["goal"],
+                "task_input": state["task_input"],
+                "plan": plan.model_dump(),
+                "observations": context_observations,
+                "knowledge_citations": knowledge["citations"],
+                "knowledge_snippets": knowledge["snippets"],
+                "review_issues": state["review_issues"],
+            },
+            ExecutorDecision,
+        )
+        if decision.action == "final":
+            if decision.final_answer is None:
+                raise RetryableTaskError("EXECUTOR_FINAL_WITHOUT_ANSWER")
+            return decision.final_answer
+        if not decision.tool_name or not decision.step_id:
+            raise RetryableTaskError("EXECUTOR_TOOL_CALL_INCOMPLETE")
+        if any(item["step_id"] == decision.step_id for item in observations):
+            # Already observed in a previous attempt; do not re-dispatch.
+            return None
+        tool_call_id = f"{context.task_id}:{decision.step_id}"
+        try:
+            result = self._router.execute(
+                tool_name=decision.tool_name,
+                arguments=decision.arguments,
+                tool_call_id=tool_call_id,
+                idempotency_key=tool_call_id,
+                allowed_tools=self._allowed_tools,
+                allowed_permissions=self._allowed_permissions,
+                worker_context=context,
+            )
+        except ToolReconciliationRequired as exc:
+            # UNKNOWN outcome: never blind-retry a side effect.
+            raise RetryableTaskError("TOOL_RECONCILIATION_REQUIRED") from exc
+        except ConnectorExecutionError as exc:
+            if exc.outcome.value == "UNKNOWN":
+                raise RetryableTaskError("TOOL_OUTCOME_UNKNOWN") from exc
+            result = {"error": {"code": exc.code}}
+        observations.append(
+            {
+                "step_id": decision.step_id,
+                "tool_name": decision.tool_name,
+                "arguments": decision.arguments,
+                "result": result,
+            }
+        )
+        if tool_call_id not in [call["tool_call_id"] for call in tool_calls]:
+            tool_calls.append(
+                {
+                    "tool_call_id": tool_call_id,
+                    "tool_name": decision.tool_name,
+                    "step_id": decision.step_id,
+                }
+            )
+        self._checkpoint(
+            context,
+            "tool_observed",
+            plan,
+            observations,
+            tool_calls,
+            knowledge,
+            memory_context=state["memory_context"],
+            context_usage=context_usage,
+        )
+        return None
+
     def _execute(
         self,
         *,
         task: dict[str, Any],
         context: WorkerExecutionContext,
-        goal: str,
-        task_input: dict[str, Any],
+        state: dict[str, Any],
         plan: Plan,
-        observations: list[dict[str, Any]],
-        tool_calls: list[dict[str, Any]],
-        knowledge: dict[str, Any],
-        review_issues: list[str],
-        context_usage: dict[str, Any],
-        memory_context: list[dict[str, Any]],
     ) -> FinalAnswer:
         for _ in range(self._max_steps):
-            context.ensure_active()
-            context_observations, observations_usage = (
-                self._observations_for_context(observations)
+            final_answer = self._executor_step(
+                context=context, state=state, plan=plan
             )
-            context_usage["observations"] = observations_usage
-            context_usage["total_used_tokens"] = (
-                context_usage["memory"]["used_tokens"]
-                + context_usage["knowledge"]["used_tokens"]
-                + observations_usage["used_tokens"]
-            )
-            decision = self._call_role(
-                _EXECUTOR_SYSTEM,
-                {
-                    "goal": goal,
-                    "task_input": task_input,
-                    "plan": plan.model_dump(),
-                    "observations": context_observations,
-                    "knowledge_citations": knowledge["citations"],
-                    "knowledge_snippets": knowledge["snippets"],
-                    "review_issues": review_issues,
-                },
-                ExecutorDecision,
-            )
-            if decision.action == "final":
-                if decision.final_answer is None:
-                    raise RetryableTaskError("EXECUTOR_FINAL_WITHOUT_ANSWER")
-                return decision.final_answer
-            if not decision.tool_name or not decision.step_id:
-                raise RetryableTaskError("EXECUTOR_TOOL_CALL_INCOMPLETE")
-            if any(item["step_id"] == decision.step_id for item in observations):
-                # Already observed in a previous attempt; do not re-dispatch.
-                continue
-            tool_call_id = f"{context.task_id}:{decision.step_id}"
-            try:
-                result = self._router.execute(
-                    tool_name=decision.tool_name,
-                    arguments=decision.arguments,
-                    tool_call_id=tool_call_id,
-                    idempotency_key=tool_call_id,
-                    allowed_tools=self._allowed_tools,
-                    allowed_permissions=self._allowed_permissions,
-                    worker_context=context,
-                )
-            except ToolReconciliationRequired as exc:
-                # UNKNOWN outcome: never blind-retry a side effect.
-                raise RetryableTaskError("TOOL_RECONCILIATION_REQUIRED") from exc
-            except ConnectorExecutionError as exc:
-                if exc.outcome.value == "UNKNOWN":
-                    raise RetryableTaskError("TOOL_OUTCOME_UNKNOWN") from exc
-                result = {"error": {"code": exc.code}}
-            observations.append(
-                {
-                    "step_id": decision.step_id,
-                    "tool_name": decision.tool_name,
-                    "arguments": decision.arguments,
-                    "result": result,
-                }
-            )
-            if tool_call_id not in tool_calls:
-                tool_calls.append(
-                    {
-                        "tool_call_id": tool_call_id,
-                        "tool_name": decision.tool_name,
-                        "step_id": decision.step_id,
-                    }
-                )
-            self._checkpoint(
-                context,
-                "tool_observed",
-                plan,
-                observations,
-                tool_calls,
-                knowledge,
-                memory_context=memory_context,
-                context_usage=context_usage,
-            )
+            if final_answer is not None:
+                return final_answer
         raise RetryableTaskError("AGENT_MAX_STEPS_EXCEEDED")
 
     # -- context loading ------------------------------------------------

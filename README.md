@@ -56,6 +56,12 @@ gate.
   fill with dedup, truncation markers and per-section usage statistics
   checkpointed for resume. Candidates are over-fetched (20) and selected
   by budget, not a fixed top-k. Configurable via `AGENT_CONTEXT_*`.
+- **Dual orchestration engines** — hand-written native loop (default)
+  or optional LangGraph `StateGraph` (`AGENT_ENGINE=langgraph`, extra
+  `agent-langgraph`), sharing every governance step (allow-list,
+  ledger, memory gate, RAG, context budget). The graph runs without a
+  LangGraph checkpointer: task-system checkpoints stay the single
+  recovery truth. Benchmarked head-to-head in the offline eval.
 - **Evaluation** — bundled labeled dataset (22 documents, 30 queries,
   4 out-of-scope queries, 10 agent tasks) and `python -m app.eval`
   producing JSON + Markdown reports; `--check` is a CI quality gate.
@@ -194,8 +200,8 @@ measure production model quality.
 ## Tests
 
 ```bash
-pip install -e ".[dev]"
-pytest -m "not integration and not postgres"   # 191 tests, no API key needed
+pip install -e ".[dev,agent-langgraph]"  # extra optional; tests skip without it
+pytest -m "not integration and not postgres"   # 197 tests, no API key needed
 ruff check app tests
 python -m app.eval --check                     # offline evaluation gate
 ```

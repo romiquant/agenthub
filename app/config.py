@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     llm_api_key: str | None = Field(default=None, repr=False)
     llm_timeout_seconds: float = 60.0
     agent_max_steps: int = 16
+    # Orchestration engine: "native" (hand-written loop, default) or
+    # "langgraph" (optional extra). Governance layers are shared.
+    agent_engine: Literal["native", "langgraph"] = "native"
     # Explicit token context budget (see app/agent/context.py).
     agent_context_total_tokens: int = 8192
     agent_context_reserved_output_tokens: int = 1024

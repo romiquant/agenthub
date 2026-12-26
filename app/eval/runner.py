@@ -167,7 +167,9 @@ class _FixtureGitHub:
 
 
 def evaluate_agent(
-    dataset: dict[str, Any], context_budget: ContextBudget | None = None
+    dataset: dict[str, Any],
+    context_budget: ContextBudget | None = None,
+    engine: str = "native",
 ) -> dict[str, Any]:
     repository = InMemoryTaskRepository()
     tasks = TaskService(repository)
@@ -190,7 +192,15 @@ def evaluate_agent(
             ),
             github,
         )
-    runtime = AgentRuntime(
+    if engine == "langgraph":
+        from app.agent.langgraph_engine import LangGraphAgentRuntime
+
+        runtime_cls: type[AgentRuntime] = LangGraphAgentRuntime
+    elif engine == "native":
+        runtime_cls = AgentRuntime
+    else:
+        raise ValueError(f"unknown engine: {engine}")
+    runtime = runtime_cls(
         llm=FakeLLMProvider(),
         router=ToolRouter(registry),
         allowed_tools={"github.get_repository", "github.get_file"},
@@ -260,6 +270,66 @@ def evaluate_agent(
         else 0.0,
         "details": details,
     }
+
+
+def evaluate_engines(dataset: dict[str, Any], repeats: int = 3) -> dict[str, Any]:
+    """Native vs LangGraph orchestration on identical tasks/providers.
+
+    Both engines share every governance step; only control flow differs,
+    so success/tool/context metrics should match and any latency delta
+    is framework overhead. Each engine runs the full task set
+    ``repeats`` times; latency is averaged across runs to damp noise.
+    Engine construction (graph compile) is measured separately and is
+    not included in per-task latency.
+    """
+    results: dict[str, Any] = {}
+    for engine in ("native", "langgraph"):
+        if engine == "langgraph":
+            try:
+                import langgraph  # noqa: F401
+            except ImportError:
+                results[engine] = {
+                    "available": False,
+                    "reason": "optional agent-langgraph extra not installed",
+                }
+                continue
+        runs = [evaluate_agent(dataset, engine=engine) for _ in range(repeats)]
+        results[engine] = {
+            "available": True,
+            "engine": engine,
+            "runs": repeats,
+            "tasks_per_run": runs[0]["tasks"],
+            "task_success_rate": round(
+                statistics.fmean(r["task_success_rate"] for r in runs), 4
+            ),
+            "tool_sequence_exact_match_rate": round(
+                statistics.fmean(
+                    r["tool_sequence_exact_match_rate"] for r in runs
+                ),
+                4,
+            ),
+            "avg_context_tokens": round(
+                statistics.fmean(r["avg_context_tokens"] for r in runs), 1
+            ),
+            "latency": {
+                "mean_ms": round(
+                    statistics.fmean(r["latency"]["mean_ms"] for r in runs), 3
+                ),
+                "p50_ms": round(
+                    statistics.fmean(r["latency"]["p50_ms"] for r in runs), 3
+                ),
+                "p95_ms": round(
+                    statistics.fmean(r["latency"]["p95_ms"] for r in runs), 3
+                ),
+            },
+        }
+    try:
+        from importlib.metadata import version
+
+        results["langgraph_version"] = version("langgraph")
+    except Exception:
+        results["langgraph_version"] = None
+    return results
 
 
 CONTEXT_BUDGET_TIERS = {
@@ -340,6 +410,7 @@ def run_benchmark(dataset_path: Path = DEFAULT_DATASET) -> dict[str, Any]:
         },
         "retrieval": evaluate_retrieval(dataset),
         "agent": evaluate_agent(dataset),
+        "engines": evaluate_engines(dataset),
         "context_budgets": evaluate_context_budgets(dataset),
     }
 
@@ -388,6 +459,34 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{report['agent']['tool_recall']}",
         f"- Latency p50 / p95 ms: {report['agent']['latency']['p50_ms']} / "
         f"{report['agent']['latency']['p95_ms']}",
+        "",
+        "## Orchestration engines (native vs LangGraph)",
+        "",
+        "| Engine | Success | Tool sequence | Avg context tokens | "
+        "Mean ms | p50 ms | p95 ms |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for engine in ("native", "langgraph"):
+        metrics = report["engines"][engine]
+        if not metrics.get("available"):
+            lines.append(f"| {engine} | not installed | - | - | - | - | - |")
+            continue
+        lines.append(
+            f"| {engine} | {metrics['task_success_rate']} | "
+            f"{metrics['tool_sequence_exact_match_rate']} | "
+            f"{metrics['avg_context_tokens']} | "
+            f"{metrics['latency']['mean_ms']} | "
+            f"{metrics['latency']['p50_ms']} | "
+            f"{metrics['latency']['p95_ms']} |"
+        )
+    lines += [
+        "",
+        f"LangGraph version: {report['engines'].get('langgraph_version')}. "
+        "Same dataset, same fake provider, "
+        f"{report['engines']['native'].get('runs', 1)} runs per engine; "
+        "graph compile time excluded from per-task latency. Both engines "
+        "share all governance steps, so metric equality is expected and "
+        "any latency delta is framework overhead.",
         "",
         "## Context budget ablation",
         "",
@@ -442,6 +541,13 @@ def check_thresholds(report: dict[str, Any]) -> list[str]:
         )
     if report["agent"]["tool_sequence_exact_match_rate"] < 0.9:
         failures.append("tool sequence exact-match rate below 0.9")
+    for engine in ("native", "langgraph"):
+        metrics = report.get("engines", {}).get(engine, {})
+        if metrics.get("available"):
+            if metrics["task_success_rate"] < 0.9:
+                failures.append(f"{engine} engine success rate below 0.9")
+            if metrics["tool_sequence_exact_match_rate"] < 0.9:
+                failures.append(f"{engine} engine tool sequence below 0.9")
     tiers = report["context_budgets"]
     if tiers["large"]["context_recall"] < tiers["small"]["context_recall"]:
         failures.append("large context budget recall below small tier")

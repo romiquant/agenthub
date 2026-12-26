@@ -98,3 +98,49 @@ task success drops to 0.6 at the smallest tier because the observations
 section starves tool results, and saturates at 1.0 from the medium tier
 (average agent context 154.5 tokens). See
 [the benchmark report](../benchmarks/REPORT.md).
+
+## Orchestration engines: native vs LangGraph
+
+Orchestration is a replaceable layer; governance is not. Two engines
+implement the same Planner -> Executor -> Reviewer flow behind the same
+`run(task, context)` interface and result structure (including
+`context_usage` and an `engine` field naming the engine that ran):
+
+- **native** (default): the hand-written loop in `app/agent/runtime.py`.
+- **langgraph** (optional `agent-langgraph` extra): a LangGraph
+  `StateGraph` in `app/agent/langgraph_engine.py` with planner /
+  executor / reviewer nodes and a bounded revision conditional edge.
+  Select with `AGENT_ENGINE=langgraph`; selecting it without the extra
+  installed fails fast with an install hint. The core install does not
+  depend on LangGraph, and its tests skip when the extra is absent.
+
+The LangGraph engine subclasses the native runtime and calls the exact
+same step methods, so structured-output validation, the tool allow-list,
+Connector Router + Tool Execution Ledger dispatch (deterministic
+tool-call IDs, UNKNOWN never auto-retried), the memory policy gate, RAG
+context loading and the token budget allocator cannot diverge between
+engines. Only control flow differs.
+
+**Single checkpoint truth.** The graph is compiled without a LangGraph
+checkpointer; graph state lives only within one attempt, and the task
+record / Worker context are passed via `config["configurable"]` as
+runtime handles, never as graph state. The task system's `agent_state`
+checkpoints remain the only recovery source, so a resumed attempt can
+never observe two disagreeing states — the classic dual-checkpoint
+failure mode of bolting a framework onto a durable task system.
+
+**When to use which.** Native: minimal dependencies, full control of
+state and recovery semantics, lowest overhead. LangGraph: team
+familiarity, ecosystem tooling (streaming, graph visualization,
+human-in-the-loop primitives) and faster experimentation with graph
+topologies — at the cost of framework dependency churn, state
+serialization constraints, and debugging through framework internals.
+
+**Measured comparison** (offline benchmark, same 10 tasks, same fake
+provider, 3 runs per engine, LangGraph 1.3.6; graph compile excluded):
+task success 1.0 vs 1.0, tool-sequence exact match 1.0 vs 1.0, average
+context 154.5 tokens both — metric equality is expected because the
+governance steps are shared. Mean per-task latency was 5.78 ms native
+vs 8.10 ms LangGraph (~2.3 ms / ~40% framework overhead at this scale;
+negligible next to real LLM latency, material only for high-frequency
+offline loops). See [the benchmark report](../benchmarks/REPORT.md).

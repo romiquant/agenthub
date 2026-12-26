@@ -41,7 +41,22 @@ def create_agent_runtime(
     allowed_tools = {
         definition.name for definition in connector_runtime.registry.list_tools()
     }
-    return AgentRuntime(
+    engine = settings.agent_engine.lower()
+    if engine == "langgraph":
+        try:
+            from app.agent.langgraph_engine import LangGraphAgentRuntime
+        except ImportError as exc:
+            raise ValueError(
+                "AGENT_ENGINE=langgraph requires the optional dependency; "
+                'install it with: pip install -e ".[agent-langgraph]"'
+            ) from exc
+        runtime_cls: type[AgentRuntime] = LangGraphAgentRuntime
+    elif engine == "native":
+        runtime_cls = AgentRuntime
+    else:  # Settings Literal normally rejects this earlier.
+        raise ValueError(f"unknown agent_engine: {settings.agent_engine}")
+    logger.info("using %s agent orchestration engine", engine)
+    return runtime_cls(
         llm=llm or create_llm_provider(settings),
         router=ToolRouter(connector_runtime.registry),
         allowed_tools=allowed_tools,

@@ -33,7 +33,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,agent-langgraph]"
       - name: Lint
         run: ruff check app tests
       - name: Validate Docker Compose
