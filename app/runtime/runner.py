@@ -3,6 +3,9 @@ import threading
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.auth import Principal
+from app.memory.policy import MemoryConfirmationRequired
+from app.memory.service import MemoryService
 from app.runtime.repository import (
     CancellationRequested,
     LeaseLost,
@@ -71,6 +74,18 @@ class WorkerExecutionContext:
         self._cancel_requested = cancel_requested
         self._lease_lost = lease_lost
         self._tool_ledger = tool_ledger
+        self._memory_service = memory_service
+
+    def _memory_principal(self) -> Principal:
+        if self._memory_service is None:
+            raise RuntimeError("Memory Service is not configured for this Worker")
+        tenant_id = self.task.get("tenant_id")
+        user_id = self.task.get("user_id")
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise RuntimeError("Claimed task is missing its tenant identity")
+        if not isinstance(user_id, str) or not user_id:
+            raise RuntimeError("Claimed task is missing its user identity")
+        return Principal(tenant_id=tenant_id, user_id=user_id)
 
     @property
     def task_id(self) -> UUID:
@@ -118,6 +133,70 @@ class WorkerExecutionContext:
             self._worker_id,
             self._fencing_token,
         )
+
+    def search_memories(self, query: str, limit: int = 5) -> dict[str, Any]:
+        """Search only the memory scope belonging to the claimed task owner."""
+        self.ensure_active()
+        if self._memory_service is None:
+            raise RuntimeError("Memory Service is not configured for this Worker")
+        result = self._memory_service.search(self._memory_principal(), query, limit)
+        self.ensure_active()
+        return result
+
+    def remember_fact_from_user_request(
+        self,
+        *,
+        fact_key: str,
+        text: str,
+        source: dict[str, Any],
+        memory_type: str = "semantic",
+    ) -> dict[str, Any]:
+        """Persist a fact only when the trusted handler identified an explicit user request.
+
+        Do not call this method for LLM recommendations. Those must go through
+        propose_memory_fact and remain pending until a real user confirmation.
+        """
+        self.ensure_active()
+        if self._memory_service is None:
+            raise RuntimeError("Memory Service is not configured for this Worker")
+        result = self._memory_service.upsert_fact(
+            self._memory_principal(),
+            fact_key,
+            text,
+            source,
+            write_intent="explicit_user_request",
+            user_confirmed=False,
+            memory_type=memory_type,
+        )
+        self.ensure_active()
+        return result
+
+    def propose_memory_fact(
+        self,
+        *,
+        fact_key: str,
+        text: str,
+        source: dict[str, Any],
+        memory_type: str = "semantic",
+    ) -> dict[str, Any]:
+        """Evaluate an LLM/runtime candidate without treating it as user consent."""
+        self.ensure_active()
+        if self._memory_service is None:
+            raise RuntimeError("Memory Service is not configured for this Worker")
+        try:
+            result = self._memory_service.upsert_fact(
+                self._memory_principal(),
+                fact_key,
+                text,
+                source,
+                write_intent="runtime_recommendation",
+                user_confirmed=False,
+                memory_type=memory_type,
+            )
+        except MemoryConfirmationRequired as exc:
+            return exc.response()
+        self.ensure_active()
+        return result
 
     def begin_tool_call(
         self,
@@ -177,6 +256,7 @@ class WorkerLoop:
         *,
         heartbeat_interval: float = 10.0,
         tool_ledger: ToolExecutionLedger | None = None,
+        memory_service: MemoryService | None = None,
     ):
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker_id must contain 1 to 128 characters")
@@ -187,6 +267,7 @@ class WorkerLoop:
         self._worker_id = worker_id
         self._heartbeat_interval = heartbeat_interval
         self._tool_ledger = tool_ledger
+        self._memory_service = memory_service
         self._logger = logging.getLogger("agenthub.runtime.worker")
 
     def _heartbeat_loop(
@@ -295,6 +376,7 @@ class WorkerLoop:
             cancel_requested,
             lease_lost,
             self._tool_ledger,
+            self._memory_service,
         )
         heartbeat.start()
 
