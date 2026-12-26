@@ -33,6 +33,29 @@ class Settings(BaseSettings):
     github_allowed_repositories: str = ""
     github_timeout_seconds: float = 10.0
 
+    # Agent runtime / LLM. llm_mode: "auto" (OpenAI-compatible when a key is
+    # configured, deterministic fake otherwise), "fake", or "openai".
+    llm_mode: str = "auto"
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_model: str = "gpt-5-mini"
+    llm_api_key: str | None = Field(default=None, repr=False)
+    llm_timeout_seconds: float = 60.0
+    agent_max_steps: int = 16
+
+    # Worker process
+    worker_id: str = ""
+    worker_lease_seconds: int = 60
+    worker_heartbeat_seconds: float = 10.0
+    worker_poll_seconds: float = 1.0
+    worker_recovery_backoff_seconds: float = 2.0
+    retry_base_delay_seconds: float = 5.0
+    retry_max_delay_seconds: float = 300.0
+
+    # Knowledge base / RAG
+    rag_enabled: bool = True
+    rag_embedding_mode: str = "auto"  # auto | hash | openai
+    rag_min_score: float = 0.05
+
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_db: str = "agenthub"
