@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     llm_api_key: str | None = Field(default=None, repr=False)
     llm_timeout_seconds: float = 60.0
     agent_max_steps: int = 16
+    # Explicit token context budget (see app/agent/context.py).
+    agent_context_total_tokens: int = 8192
+    agent_context_reserved_output_tokens: int = 1024
+    agent_context_reserved_system_tokens: int = 1024
+    agent_context_memory_ratio: float = 0.25
+    agent_context_knowledge_ratio: float = 0.55
+    agent_context_observations_ratio: float = 0.20
+    agent_context_candidate_limit: int = 20
 
     # Worker process
     worker_id: str = ""

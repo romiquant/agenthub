@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.agent.context import ContextBudget, ContextItem, HeuristicTokenEstimator, allocate
 from app.agent.llm import FakeLLMProvider
 from app.agent.runtime import AgentRuntime
 from app.agent.skills import register_agent_skills
@@ -165,7 +166,9 @@ class _FixtureGitHub:
         }
 
 
-def evaluate_agent(dataset: dict[str, Any]) -> dict[str, Any]:
+def evaluate_agent(
+    dataset: dict[str, Any], context_budget: ContextBudget | None = None
+) -> dict[str, Any]:
     repository = InMemoryTaskRepository()
     tasks = TaskService(repository)
     worker = WorkerService(repository, lease_seconds=30)
@@ -193,6 +196,7 @@ def evaluate_agent(dataset: dict[str, Any]) -> dict[str, Any]:
         allowed_tools={"github.get_repository", "github.get_file"},
         allowed_permissions={ToolPermission.READ},
         knowledge_service=build_knowledge_service(dataset),
+        context_budget=context_budget,
     )
     handlers = TaskHandlerRegistry()
     register_agent_skills(handlers, runtime)
@@ -204,6 +208,7 @@ def evaluate_agent(dataset: dict[str, Any]) -> dict[str, Any]:
     exact_tool_sequences = 0
     tool_precision_total = tool_recall_total = 0.0
     latencies = []
+    context_tokens = []
     details = []
     for item in dataset["agent_tasks"]:
         tasks.submit(
@@ -225,6 +230,7 @@ def evaluate_agent(dataset: dict[str, Any]) -> dict[str, Any]:
             result = outcome["task"]["result"]
             actual = [call["tool_name"] for call in result["tool_calls"]]
             approved = bool(result["review"]["approved"])
+            context_tokens.append(result["context_usage"]["total_used_tokens"])
             if approved and item["repository"] in result["summary"]:
                 successes += 1
         if actual == expected:
@@ -249,8 +255,72 @@ def evaluate_agent(dataset: dict[str, Any]) -> dict[str, Any]:
         "tool_precision": round(tool_precision_total / count, 4),
         "tool_recall": round(tool_recall_total / count, 4),
         "latency": _latency_stats(latencies),
+        "avg_context_tokens": round(statistics.fmean(context_tokens), 1)
+        if context_tokens
+        else 0.0,
         "details": details,
     }
+
+
+CONTEXT_BUDGET_TIERS = {
+    "small": ContextBudget(
+        total_tokens=768, reserved_output_tokens=128, reserved_system_tokens=128
+    ),
+    "medium": ContextBudget(
+        total_tokens=2048, reserved_output_tokens=256, reserved_system_tokens=256
+    ),
+    "large": ContextBudget(),  # default 8192 window
+}
+
+
+def evaluate_context_budgets(dataset: dict[str, Any]) -> dict[str, Any]:
+    """Ablation: what does the context budget buy, and what does it cost?
+
+    For each tier, retrieval candidates (limit=20, hybrid+rerank) are run
+    through the real allocator; context recall measures how many labeled
+    relevant documents survive into the prompt. Agent tasks then run
+    end-to-end under the same tier.
+    """
+    service = build_knowledge_service(dataset)
+    estimator = HeuristicTokenEstimator()
+    results: dict[str, Any] = {}
+    for name, budget in CONTEXT_BUDGET_TIERS.items():
+        knowledge_budget = budget.section_budget("knowledge")
+        recalls, used_tokens, selected_counts, truncated = [], [], [], 0
+        for item in dataset["queries"]:
+            outcome = service.search(
+                PRINCIPAL, item["query"], limit=budget.candidate_limit,
+                mode="hybrid", rerank=True,
+            )
+            items = [
+                ContextItem(
+                    text=row["text"],
+                    score=row.get("relevance") or row.get("score") or 0.0,
+                    metadata={"document_id": row["document_id"]},
+                )
+                for row in outcome["results"]
+            ]
+            allocation = allocate(items, knowledge_budget, estimator)
+            selected_docs = {
+                entry.item.metadata["document_id"] for entry in allocation.selected
+            }
+            relevant = set(item["relevant"])
+            recalls.append(len(relevant & selected_docs) / len(relevant))
+            used_tokens.append(allocation.usage["used_tokens"])
+            selected_counts.append(allocation.usage["selected"])
+            truncated += allocation.usage["truncated"]
+        agent = evaluate_agent(dataset, context_budget=budget)
+        results[name] = {
+            "total_tokens": budget.total_tokens,
+            "knowledge_budget_tokens": knowledge_budget,
+            "context_recall": round(statistics.fmean(recalls), 4),
+            "avg_knowledge_tokens": round(statistics.fmean(used_tokens), 1),
+            "avg_selected_snippets": round(statistics.fmean(selected_counts), 2),
+            "truncated_snippets": truncated,
+            "agent_task_success_rate": agent["task_success_rate"],
+            "avg_agent_context_tokens": agent["avg_context_tokens"],
+        }
+    return results
 
 
 def run_benchmark(dataset_path: Path = DEFAULT_DATASET) -> dict[str, Any]:
@@ -270,6 +340,7 @@ def run_benchmark(dataset_path: Path = DEFAULT_DATASET) -> dict[str, Any]:
         },
         "retrieval": evaluate_retrieval(dataset),
         "agent": evaluate_agent(dataset),
+        "context_budgets": evaluate_context_budgets(dataset),
     }
 
 
@@ -318,6 +389,26 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Latency p50 / p95 ms: {report['agent']['latency']['p50_ms']} / "
         f"{report['agent']['latency']['p95_ms']}",
         "",
+        "## Context budget ablation",
+        "",
+        "| Tier | Window | Knowledge budget | Context recall | "
+        "Avg knowledge tokens | Avg snippets | Truncated | "
+        "Agent success | Avg agent context tokens |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for name, metrics in report["context_budgets"].items():
+        lines.append(
+            f"| {name} | {metrics['total_tokens']} | "
+            f"{metrics['knowledge_budget_tokens']} | "
+            f"{metrics['context_recall']} | "
+            f"{metrics['avg_knowledge_tokens']} | "
+            f"{metrics['avg_selected_snippets']} | "
+            f"{metrics['truncated_snippets']} | "
+            f"{metrics['agent_task_success_rate']} | "
+            f"{metrics['avg_agent_context_tokens']} |"
+        )
+    lines += [
+        "",
         "## Interpretation",
         "",
         "These numbers are from actually running the bundled dataset through",
@@ -351,4 +442,12 @@ def check_thresholds(report: dict[str, Any]) -> list[str]:
         )
     if report["agent"]["tool_sequence_exact_match_rate"] < 0.9:
         failures.append("tool sequence exact-match rate below 0.9")
+    tiers = report["context_budgets"]
+    if tiers["large"]["context_recall"] < tiers["small"]["context_recall"]:
+        failures.append("large context budget recall below small tier")
+    if tiers["large"]["agent_task_success_rate"] < 0.9:
+        failures.append("large context budget agent success below 0.9")
+    for name, metrics in tiers.items():
+        if metrics["avg_knowledge_tokens"] > metrics["knowledge_budget_tokens"]:
+            failures.append(f"{name} tier exceeds its knowledge budget")
     return failures

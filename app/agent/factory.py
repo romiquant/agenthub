@@ -2,6 +2,7 @@
 
 import logging
 
+from app.agent.context import ContextBudget
 from app.agent.llm import FakeLLMProvider, LLMProvider, OpenAICompatibleProvider
 from app.agent.runtime import AgentRuntime
 from app.config import Settings
@@ -49,4 +50,13 @@ def create_agent_runtime(
         allowed_permissions={ToolPermission.READ},
         knowledge_service=knowledge_service,
         max_steps=settings.agent_max_steps,
+        context_budget=ContextBudget(
+            total_tokens=settings.agent_context_total_tokens,
+            reserved_output_tokens=settings.agent_context_reserved_output_tokens,
+            reserved_system_tokens=settings.agent_context_reserved_system_tokens,
+            memory_ratio=settings.agent_context_memory_ratio,
+            knowledge_ratio=settings.agent_context_knowledge_ratio,
+            observations_ratio=settings.agent_context_observations_ratio,
+            candidate_limit=settings.agent_context_candidate_limit,
+        ),
     )

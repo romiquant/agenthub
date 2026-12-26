@@ -50,6 +50,12 @@ gate.
   claimed task lease; client (stdio + HTTP) and adapter that register
   external MCP tools into the Connector Registry with dynamically
   generated argument models.
+- **Context budgeting** — explicit token budget allocator
+  (`app/agent/context.py`): output/system reserves plus ratio-based
+  memory / knowledge / observations sections, relevance-ordered greedy
+  fill with dedup, truncation markers and per-section usage statistics
+  checkpointed for resume. Candidates are over-fetched (20) and selected
+  by budget, not a fixed top-k. Configurable via `AGENT_CONTEXT_*`.
 - **Evaluation** — bundled labeled dataset (22 documents, 30 queries,
   4 out-of-scope queries, 10 agent tasks) and `python -m app.eval`
   producing JSON + Markdown reports; `--check` is a CI quality gate.
@@ -174,7 +180,14 @@ Full report: [docs/benchmarks/REPORT.md](docs/benchmarks/REPORT.md).
 
 Primary-citation accuracy 1.0, citation precision 0.6667,
 out-of-scope refusal rate 1.0. Agent tasks: success rate 1.0,
-tool-sequence exact-match 1.0 (10 tasks). These numbers validate
+tool-sequence exact-match 1.0 (10 tasks).
+
+Context-budget ablation (768 / 2048 / 8192-token windows): context
+recall is 0.8556 at every tier (relevant snippets are short and rank
+first; average knowledge context ~108 tokens), while agent task success
+is 0.6 at the smallest tier — the observations section starves tool
+results — and saturates at 1.0 from the medium tier (average agent
+context 154.5 tokens). These numbers validate
 pipeline correctness and relative configuration quality; they do not
 measure production model quality.
 
@@ -182,7 +195,7 @@ measure production model quality.
 
 ```bash
 pip install -e ".[dev]"
-pytest -m "not integration and not postgres"   # 183 tests, no API key needed
+pytest -m "not integration and not postgres"   # 191 tests, no API key needed
 ruff check app tests
 python -m app.eval --check                     # offline evaluation gate
 ```

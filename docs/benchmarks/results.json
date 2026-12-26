@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-26T11:10:15.055277+00:00",
+  "generated_at": "2026-12-26T13:10:53.942859+00:00",
   "environment": {
     "python": "3.12.3",
     "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
@@ -18,9 +18,9 @@
       "recall_at_5": 0.8278,
       "mrr": 0.8667,
       "latency": {
-        "mean_ms": 2.781,
-        "p50_ms": 2.619,
-        "p95_ms": 3.934
+        "mean_ms": 2.693,
+        "p50_ms": 2.584,
+        "p95_ms": 3.614
       }
     },
     "lexical_bm25": {
@@ -29,9 +29,9 @@
       "recall_at_5": 0.8222,
       "mrr": 0.8333,
       "latency": {
-        "mean_ms": 1.87,
-        "p50_ms": 1.799,
-        "p95_ms": 2.282
+        "mean_ms": 1.631,
+        "p50_ms": 1.576,
+        "p95_ms": 1.883
       }
     },
     "hybrid": {
@@ -40,9 +40,9 @@
       "recall_at_5": 0.8556,
       "mrr": 0.8667,
       "latency": {
-        "mean_ms": 4.253,
-        "p50_ms": 4.096,
-        "p95_ms": 5.146
+        "mean_ms": 4.185,
+        "p50_ms": 4.057,
+        "p95_ms": 5.178
       }
     },
     "hybrid_rerank": {
@@ -51,9 +51,9 @@
       "recall_at_5": 0.8556,
       "mrr": 0.8667,
       "latency": {
-        "mean_ms": 4.446,
-        "p50_ms": 4.291,
-        "p95_ms": 5.485
+        "mean_ms": 4.345,
+        "p50_ms": 4.24,
+        "p95_ms": 5.162
       },
       "citation_accuracy": 1.0,
       "citation_precision": 0.6667,
@@ -68,10 +68,11 @@
     "tool_precision": 1.0,
     "tool_recall": 1.0,
     "latency": {
-      "mean_ms": 5.79,
-      "p50_ms": 5.539,
-      "p95_ms": 7.305
+      "mean_ms": 5.937,
+      "p50_ms": 5.881,
+      "p95_ms": 7.113
     },
+    "avg_context_tokens": 154.5,
     "details": [
       {
         "repository": "romiquant/agenthub",
@@ -210,5 +211,37 @@
         "review_approved": true
       }
     ]
+  },
+  "context_budgets": {
+    "small": {
+      "total_tokens": 768,
+      "knowledge_budget_tokens": 281,
+      "context_recall": 0.8556,
+      "avg_knowledge_tokens": 102.5,
+      "avg_selected_snippets": 1.43,
+      "truncated_snippets": 1,
+      "agent_task_success_rate": 0.6,
+      "avg_agent_context_tokens": 135.0
+    },
+    "medium": {
+      "total_tokens": 2048,
+      "knowledge_budget_tokens": 844,
+      "context_recall": 0.8556,
+      "avg_knowledge_tokens": 108.1,
+      "avg_selected_snippets": 1.5,
+      "truncated_snippets": 0,
+      "agent_task_success_rate": 1.0,
+      "avg_agent_context_tokens": 154.5
+    },
+    "large": {
+      "total_tokens": 8192,
+      "knowledge_budget_tokens": 3379,
+      "context_recall": 0.8556,
+      "avg_knowledge_tokens": 108.1,
+      "avg_selected_snippets": 1.5,
+      "truncated_snippets": 0,
+      "agent_task_success_rate": 1.0,
+      "avg_agent_context_tokens": 154.5
+    }
   }
 }

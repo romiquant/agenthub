@@ -62,3 +62,39 @@ Skills, and polls with lease heartbeat. SIGTERM/SIGINT stop claiming new
 work after the current task. Skills run with READ tool permission by
 default; granting WRITE/ADMIN is a deployment decision, never a
 task-input decision.
+
+## Context budget
+
+Prompt context is allocated against an explicit token budget
+(`app/agent/context.py`), not a fixed item count. `ContextBudget` reserves
+output and system-prompt tokens off the top of the window and splits the
+remainder across memory (25%), knowledge (55%) and observations (20%) by
+default; all values are configurable via `AGENT_CONTEXT_*` settings or by
+injecting a budget into `AgentRuntime`.
+
+The runtime over-fetches candidates (20 by default) from memory and
+knowledge search, then `allocate()` fills each section greedily in
+relevance order: normalized duplicates are dropped, items that fit are
+included whole, an item that does not fit is truncated with an explicit
+marker only when at least 64 tokens remain (filling the section), and
+otherwise it is skipped so smaller items can still fit. Token counts come
+from a deterministic heuristic estimator (CJK ~1 token/char, other text
+~4 chars/token) behind a protocol, so a model-specific tokenizer can be
+injected when exact counts matter.
+
+Observations are budgeted as a prompt-only view: every step keeps a
+`step_id`/`tool_name` skeleton, recent results win budget over older ones,
+and oversized results degrade to a truncated summary. The checkpoint
+always stores the full observations plus the allocated memory/knowledge
+selection and per-section usage statistics, so a recovered attempt reuses
+exactly the same context and ledger idempotency is unaffected. Final task
+results expose `context_usage` (budget, per-section used/dropped/truncated
+counts, total used tokens).
+
+The offline benchmark ablates three budget tiers (768 / 2048 / 8192 token
+windows). On the bundled dataset, context recall is identical across
+tiers (0.8556; relevant snippets are short and rank first), while agent
+task success drops to 0.6 at the smallest tier because the observations
+section starves tool results, and saturates at 1.0 from the medium tier
+(average agent context 154.5 tokens). See
+[the benchmark report](../benchmarks/REPORT.md).

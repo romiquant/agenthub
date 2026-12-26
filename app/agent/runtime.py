@@ -13,6 +13,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.agent.context import (
+    ContextBudget,
+    ContextItem,
+    HeuristicTokenEstimator,
+    TokenEstimator,
+    allocate,
+)
 from app.agent.llm import LLMError, LLMProvider
 from app.auth import Principal
 from app.connectors.base import (
@@ -115,6 +122,8 @@ class AgentRuntime:
         knowledge_service: Any | None = None,
         max_steps: int = 16,
         max_review_rounds: int = 2,
+        context_budget: ContextBudget | None = None,
+        token_estimator: TokenEstimator | None = None,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
@@ -125,6 +134,8 @@ class AgentRuntime:
         self._knowledge = knowledge_service
         self._max_steps = max_steps
         self._max_review_rounds = max_review_rounds
+        self._context_budget = context_budget or ContextBudget()
+        self._estimator = token_estimator or HeuristicTokenEstimator()
 
     # -- role calls -----------------------------------------------------
     def _call_role(self, system: str, state: dict[str, Any], model: type[BaseModel]):
@@ -152,8 +163,16 @@ class AgentRuntime:
         observations: list[dict[str, Any]] = list(resume.get("observations") or [])
         tool_calls: list[dict[str, Any]] = list(resume.get("tool_calls") or [])
 
-        memory_context = self._load_memory(context, goal, resume)
-        knowledge = self._load_knowledge(task, goal, resume)
+        memory_context, memory_usage = self._load_memory(context, goal, resume)
+        knowledge, knowledge_usage = self._load_knowledge(task, goal, resume)
+        context_usage: dict[str, Any] = {
+            "budget": self._context_budget.describe(),
+            "memory": memory_usage,
+            "knowledge": knowledge_usage,
+            "observations": None,
+            "total_used_tokens": memory_usage["used_tokens"]
+            + knowledge_usage["used_tokens"],
+        }
 
         if resume.get("plan"):
             plan = Plan.model_validate(resume["plan"])
@@ -170,7 +189,16 @@ class AgentRuntime:
                 Plan,
             )
             self._validate_plan(plan)
-            self._checkpoint(context, "planned", plan, observations, tool_calls, knowledge)
+            self._checkpoint(
+                context,
+                "planned",
+                plan,
+                observations,
+                tool_calls,
+                knowledge,
+                memory_context=memory_context,
+                context_usage=context_usage,
+            )
 
         final_answer: FinalAnswer | None = None
         review: Review | None = None
@@ -187,13 +215,16 @@ class AgentRuntime:
                 tool_calls=tool_calls,
                 knowledge=knowledge,
                 review_issues=review_issues,
+                context_usage=context_usage,
+                memory_context=memory_context,
             )
+            review_observations, _ = self._observations_for_context(observations)
             review = self._call_role(
                 _REVIEWER_SYSTEM,
                 {
                     "goal": goal,
                     "plan": plan.model_dump(),
-                    "observations": observations,
+                    "observations": review_observations,
                     "final_answer": final_answer.model_dump(),
                 },
                 Review,
@@ -205,6 +236,8 @@ class AgentRuntime:
                 observations,
                 tool_calls,
                 knowledge,
+                memory_context=memory_context,
+                context_usage=context_usage,
                 review=review,
                 review_round=round_index,
             )
@@ -229,6 +262,7 @@ class AgentRuntime:
             ],
             "review": review.model_dump(),
             "memory_context_count": len(memory_context),
+            "context_usage": context_usage,
             "resumed": context.is_resumed,
             "attempt": context.attempt,
             "llm_provider": getattr(self._llm, "name", "unknown"),
@@ -255,16 +289,27 @@ class AgentRuntime:
         tool_calls: list[dict[str, Any]],
         knowledge: dict[str, Any],
         review_issues: list[str],
+        context_usage: dict[str, Any],
+        memory_context: list[dict[str, Any]],
     ) -> FinalAnswer:
         for _ in range(self._max_steps):
             context.ensure_active()
+            context_observations, observations_usage = (
+                self._observations_for_context(observations)
+            )
+            context_usage["observations"] = observations_usage
+            context_usage["total_used_tokens"] = (
+                context_usage["memory"]["used_tokens"]
+                + context_usage["knowledge"]["used_tokens"]
+                + observations_usage["used_tokens"]
+            )
             decision = self._call_role(
                 _EXECUTOR_SYSTEM,
                 {
                     "goal": goal,
                     "task_input": task_input,
                     "plan": plan.model_dump(),
-                    "observations": observations,
+                    "observations": context_observations,
                     "knowledge_citations": knowledge["citations"],
                     "knowledge_snippets": knowledge["snippets"],
                     "review_issues": review_issues,
@@ -315,59 +360,170 @@ class AgentRuntime:
                     }
                 )
             self._checkpoint(
-                context, "tool_observed", plan, observations, tool_calls, knowledge
+                context,
+                "tool_observed",
+                plan,
+                observations,
+                tool_calls,
+                knowledge,
+                memory_context=memory_context,
+                context_usage=context_usage,
             )
         raise RetryableTaskError("AGENT_MAX_STEPS_EXCEEDED")
 
     # -- context loading ------------------------------------------------
+    def _empty_usage(self, section: str) -> dict[str, Any]:
+        return {
+            "budget_tokens": self._context_budget.section_budget(section),
+            "used_tokens": 0,
+            "candidates": 0,
+            "selected": 0,
+            "dropped_duplicates": 0,
+            "dropped_over_budget": 0,
+            "truncated": 0,
+        }
+
+    @staticmethod
+    def _score(row: dict[str, Any], rank: int) -> float:
+        for key in ("relevance", "score"):
+            value = row.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value)
+        return 1.0 / (rank + 1)
+
     def _load_memory(
         self, context: WorkerExecutionContext, goal: str, resume: dict[str, Any]
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if resume.get("memory_context") is not None:
-            return list(resume["memory_context"])
+            usage = (resume.get("context_usage") or {}).get("memory") or self._empty_usage(
+                "memory"
+            )
+            return list(resume["memory_context"]), usage
         if not goal:
-            return []
+            return [], self._empty_usage("memory")
         try:
-            result = context.search_memories(goal, limit=5)
+            result = context.search_memories(
+                goal, limit=self._context_budget.candidate_limit
+            )
         except RuntimeError:
-            return []  # Memory Service not configured for this Worker
+            return [], self._empty_usage("memory")  # not configured
         rows = result.get("results") if isinstance(result, dict) else None
         if not isinstance(rows, list):
-            return []
-        return [
-            {"memory": str(row.get("memory", ""))[:2000]}
-            for row in rows
+            return [], self._empty_usage("memory")
+        items = [
+            ContextItem(text=str(row.get("memory", "")), score=self._score(row, rank))
+            for rank, row in enumerate(rows)
             if isinstance(row, dict) and row.get("memory")
         ]
+        allocation = allocate(
+            items,
+            self._context_budget.section_budget("memory"),
+            self._estimator,
+        )
+        selected = [{"memory": entry.text} for entry in allocation.selected]
+        return selected, allocation.usage
 
     def _load_knowledge(
         self, task: dict[str, Any], goal: str, resume: dict[str, Any]
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         if resume.get("knowledge") is not None:
-            return resume["knowledge"]
+            usage = (resume.get("context_usage") or {}).get(
+                "knowledge"
+            ) or self._empty_usage("knowledge")
+            return resume["knowledge"], usage
         empty = {"citations": [], "snippets": [], "refused": False}
         if self._knowledge is None or not goal:
-            return empty
+            return empty, self._empty_usage("knowledge")
         principal = Principal(tenant_id=task["tenant_id"], user_id=task["user_id"])
         try:
-            result = self._knowledge.search(principal, goal, limit=5)
+            result = self._knowledge.search(
+                principal, goal, limit=self._context_budget.candidate_limit
+            )
         except Exception:
             logger.warning("knowledge search failed; continuing without RAG", exc_info=True)
-            return empty
-        citations = []
-        snippets = []
-        for item in result.get("results", []):
-            citation = item.get("citation")
-            if citation:
-                citations.append(citation)
-            snippets.append(
-                {"citation": citation, "text": str(item.get("text", ""))[:2000]}
+            return empty, self._empty_usage("knowledge")
+        items = [
+            ContextItem(
+                text=str(item.get("text", "")),
+                score=self._score(item, rank),
+                metadata={"citation": item.get("citation")},
             )
-        return {
+            for rank, item in enumerate(result.get("results", []))
+            if isinstance(item, dict) and item.get("text")
+        ]
+        allocation = allocate(
+            items,
+            self._context_budget.section_budget("knowledge"),
+            self._estimator,
+        )
+        citations: list[Any] = []
+        snippets = []
+        for entry in allocation.selected:
+            citation = entry.item.metadata.get("citation")
+            if citation and citation not in citations:
+                citations.append(citation)
+            snippets.append({"citation": citation, "text": entry.text})
+        knowledge = {
             "citations": citations,
             "snippets": snippets,
             "refused": bool(result.get("refused")),
         }
+        return knowledge, allocation.usage
+
+    def _observations_for_context(
+        self, observations: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Budgeted view of observations for Executor/Reviewer prompts.
+
+        The full observations stay in the checkpoint untouched; only the
+        prompt copy is compressed. Every step keeps a skeleton
+        (step_id/tool_name) so completion tracking and review still see
+        which steps ran, even when the result body is summarized away.
+        More recent observations win budget over older ones.
+        """
+        items = [
+            ContextItem(
+                text=json.dumps(item.get("result"), ensure_ascii=False, default=str),
+                score=float(index + 1),  # recency wins
+                metadata={"index": index},
+            )
+            for index, item in enumerate(observations)
+        ]
+        allocation = allocate(
+            items,
+            self._context_budget.section_budget("observations"),
+            self._estimator,
+        )
+        by_index = {entry.item.metadata["index"]: entry for entry in allocation.selected}
+        view: list[dict[str, Any]] = []
+        for index, item in enumerate(observations):
+            entry = by_index.get(index)
+            base = {
+                "step_id": item["step_id"],
+                "tool_name": item["tool_name"],
+                "arguments": item.get("arguments") or {},
+            }
+            if entry is None:
+                view.append(
+                    {
+                        **base,
+                        "result": {},
+                        "result_summary": "[omitted: context budget]",
+                        "truncated": True,
+                    }
+                )
+            elif entry.truncated:
+                view.append(
+                    {
+                        **base,
+                        "result": {},
+                        "result_summary": entry.text,
+                        "truncated": True,
+                    }
+                )
+            else:
+                view.append({**base, "result": item.get("result")})
+        return view, allocation.usage
 
     def _checkpoint(
         self,
@@ -378,6 +534,8 @@ class AgentRuntime:
         tool_calls: list[dict[str, Any]],
         knowledge: dict[str, Any],
         *,
+        memory_context: list[dict[str, Any]],
+        context_usage: dict[str, Any],
         review: Review | None = None,
         review_round: int | None = None,
     ) -> None:
@@ -387,6 +545,10 @@ class AgentRuntime:
             "observations": observations,
             "tool_calls": tool_calls,
             "knowledge": knowledge,
+            # Allocated context is checkpointed so a recovered attempt
+            # reuses exactly the same memory/knowledge selection.
+            "memory_context": memory_context,
+            "context_usage": context_usage,
         }
         if review is not None:
             payload["review"] = review.model_dump()
