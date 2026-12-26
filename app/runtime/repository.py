@@ -70,6 +70,20 @@ class WorkerRepository(Protocol):
         self, task_id: UUID, worker_id: str, fencing_token: int
     ) -> dict[str, Any] | None: ...
 
+    def reclaim_expired_leases(
+        self, *, limit: int = 100, backoff_base_seconds: float = 0.0
+    ) -> list[dict[str, Any]]: ...
+
+    def schedule_retry(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        delay_seconds: float,
+        error: dict[str, Any],
+    ) -> dict[str, Any]: ...
+
 
 class PostgresTaskRepository:
     def __init__(self, settings: Settings):
@@ -99,6 +113,7 @@ class PostgresTaskRepository:
             "finished_at",
             "cancel_requested_at",
             "lease_expires_at",
+            "available_at",
         ):
             if result.get(field) is not None:
                 result[field] = result[field].isoformat()
@@ -109,16 +124,26 @@ class PostgresTaskRepository:
         principal: Principal,
         task_type: str,
         task_input: dict[str, Any],
+        *,
+        max_attempts: int = 3,
     ) -> dict[str, Any]:
+        if not 1 <= max_attempts <= 10:
+            raise ValueError("max_attempts must be between 1 and 10")
         with self._connection() as connection:
             with connection.transaction():
                 row = connection.execute(
                     """
-                    INSERT INTO agent_tasks (tenant_id, user_id, task_type, input)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO agent_tasks (tenant_id, user_id, task_type, input, max_attempts)
+                    VALUES (%s, %s, %s, %s, %s)
                     RETURNING *
                     """,
-                    (principal.tenant_id, principal.user_id, task_type, Jsonb(task_input)),
+                    (
+                        principal.tenant_id,
+                        principal.user_id,
+                        task_type,
+                        Jsonb(task_input),
+                        max_attempts,
+                    ),
                 ).fetchone()
                 connection.execute(
                     """
@@ -224,6 +249,8 @@ class PostgresTaskRepository:
 
     def claim_next(self, worker_id: str, lease_seconds: int) -> dict[str, Any] | None:
         self._validate_lease_args(worker_id, lease_seconds)
+        # Recover tasks whose Worker disappeared before looking for new work.
+        self.reclaim_expired_leases()
         with self._connection() as connection:
             with connection.transaction():
                 candidate = connection.execute(
@@ -231,6 +258,7 @@ class PostgresTaskRepository:
                     SELECT *
                     FROM agent_tasks
                     WHERE state = 'PENDING' AND cancel_requested_at IS NULL
+                      AND available_at <= clock_timestamp()
                     ORDER BY created_at, id
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
@@ -275,6 +303,170 @@ class PostgresTaskRepository:
                     },
                 )
         return self._serialize(claimed)
+
+    def reclaim_expired_leases(
+        self, *, limit: int = 100, backoff_base_seconds: float = 0.0
+    ) -> list[dict[str, Any]]:
+        """Return expired RUNNING tasks to PENDING (or terminal states).
+
+        A task whose cancel was requested becomes CANCELLED; a task that has
+        exhausted max_attempts becomes FAILED; otherwise it becomes PENDING
+        with an exponential-backoff availability time. Fencing tokens are
+        left in place and incremented on the next claim, so the previous
+        Worker's writes stay fenced out.
+        """
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        if backoff_base_seconds < 0:
+            raise ValueError("backoff_base_seconds must not be negative")
+        reclaimed: list[dict[str, Any]] = []
+        with self._connection() as connection:
+            with connection.transaction():
+                rows = connection.execute(
+                    """
+                    SELECT * FROM agent_tasks
+                    WHERE state = 'RUNNING'
+                      AND lease_expires_at <= clock_timestamp()
+                    ORDER BY lease_expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for row in rows:
+                    if row["cancel_requested_at"] is not None:
+                        target, event = TaskStatus.CANCELLED, "TASK_CANCELLED"
+                        error = None
+                    elif row["attempt"] >= row.get("max_attempts", 3):
+                        target, event = TaskStatus.FAILED, "TASK_FAILED"
+                        error = {
+                            "code": "MAX_ATTEMPTS_EXCEEDED",
+                            "attempt": row["attempt"],
+                            "reason": "worker_lease_expired",
+                        }
+                    else:
+                        target, event = TaskStatus.PENDING, "LEASE_EXPIRED_RECLAIMED"
+                        error = {
+                            "code": "WORKER_LEASE_EXPIRED",
+                            "attempt": row["attempt"],
+                        }
+                    TaskStateMachine.assert_transition(row["state"], target)
+                    delay = min(
+                        300.0,
+                        backoff_base_seconds * (2 ** max(0, row["attempt"] - 1)),
+                    )
+                    updated = connection.execute(
+                        """
+                        UPDATE agent_tasks
+                        SET state = %s,
+                            error = %s,
+                            lease_owner = NULL,
+                            lease_expires_at = NULL,
+                            available_at = clock_timestamp()
+                                + (%s * INTERVAL '1 second'),
+                            finished_at = CASE WHEN %s IN ('FAILED', 'CANCELLED')
+                                THEN NOW() ELSE finished_at END,
+                            version = version + 1,
+                            updated_at = NOW()
+                        WHERE id = %s AND version = %s AND state = 'RUNNING'
+                        RETURNING *
+                        """,
+                        (
+                            target.value,
+                            Jsonb(error) if error is not None else None,
+                            delay,
+                            target.value,
+                            row["id"],
+                            row["version"],
+                        ),
+                    ).fetchone()
+                    if updated is None:
+                        continue
+                    self._insert_event(
+                        connection,
+                        updated,
+                        event_type=event,
+                        from_state=TaskStatus.RUNNING.value,
+                        to_state=target.value,
+                        payload={
+                            "previous_worker_id": row["lease_owner"],
+                            "attempt": row["attempt"],
+                            "backoff_seconds": delay,
+                        },
+                    )
+                    reclaimed.append(self._serialize(updated))
+        return reclaimed
+
+    def schedule_retry(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        delay_seconds: float,
+        error: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Move a RUNNING task back to PENDING after a retryable failure."""
+        self._validate_worker_id(worker_id)
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds must not be negative")
+        with self._connection() as connection:
+            with connection.transaction():
+                current = connection.execute(
+                    """
+                    SELECT *, lease_expires_at > clock_timestamp() AS lease_is_valid
+                    FROM agent_tasks WHERE id = %s FOR UPDATE
+                    """,
+                    (task_id,),
+                ).fetchone()
+                current = self._require_live_lease(current, worker_id, fencing_token)
+                if current["cancel_requested_at"] is not None:
+                    raise CancellationRequested
+                exhausted = current["attempt"] >= current.get("max_attempts", 3)
+                target = TaskStatus.FAILED if exhausted else TaskStatus.PENDING
+                TaskStateMachine.assert_transition(current["state"], target)
+                updated = connection.execute(
+                    """
+                    UPDATE agent_tasks
+                    SET state = %s,
+                        error = %s,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        available_at = clock_timestamp()
+                            + (%s * INTERVAL '1 second'),
+                        finished_at = CASE WHEN %s = 'FAILED'
+                            THEN NOW() ELSE finished_at END,
+                        version = version + 1,
+                        updated_at = NOW()
+                    WHERE id = %s AND version = %s AND state = 'RUNNING'
+                    RETURNING *
+                    """,
+                    (
+                        target.value,
+                        Jsonb(error),
+                        0 if exhausted else delay_seconds,
+                        target.value,
+                        task_id,
+                        current["version"],
+                    ),
+                ).fetchone()
+                if updated is None:
+                    raise LeaseLost
+                self._insert_event(
+                    connection,
+                    updated,
+                    event_type="TASK_FAILED" if exhausted else "TASK_RETRY_SCHEDULED",
+                    from_state=TaskStatus.RUNNING.value,
+                    to_state=target.value,
+                    payload={
+                        "worker_id": worker_id,
+                        "attempt": current["attempt"],
+                        "delay_seconds": 0 if exhausted else delay_seconds,
+                    },
+                )
+        return self._serialize(updated)
 
     def heartbeat(
         self,
@@ -635,7 +827,11 @@ class InMemoryTaskRepository:
         principal: Principal,
         task_type: str,
         task_input: dict[str, Any],
+        *,
+        max_attempts: int = 3,
     ) -> dict[str, Any]:
+        if not 1 <= max_attempts <= 10:
+            raise ValueError("max_attempts must be between 1 and 10")
         with self._lock:
             task_id = self._uuid4()
             now = self._datetime.now(self._timezone.utc).isoformat()
@@ -658,6 +854,8 @@ class InMemoryTaskRepository:
                 "lease_owner": None,
                 "lease_expires_at": None,
                 "fencing_token": 0,
+                "max_attempts": max_attempts,
+                "available_at": now,
             }
             self._rows[(principal.tenant_id, principal.user_id, task_id)] = row
             self.events.append(
@@ -680,12 +878,16 @@ class InMemoryTaskRepository:
         PostgresTaskRepository._validate_lease_args(worker_id, lease_seconds)
         from datetime import timedelta
 
+        self.reclaim_expired_leases()
         with self._lock:
+            now = self._datetime.now(self._timezone.utc)
             pending = [
                 row
                 for row in self._rows.values()
                 if row["state"] == TaskStatus.PENDING.value
                 and row["cancel_requested_at"] is None
+                and self._datetime.fromisoformat(row.get("available_at") or row["created_at"])
+                <= now
             ]
             if not pending:
                 return None
@@ -898,3 +1100,114 @@ class InMemoryTaskRepository:
                 }
             )
             return dict(row)
+
+    def reclaim_expired_leases(
+        self, *, limit: int = 100, backoff_base_seconds: float = 0.0
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        if backoff_base_seconds < 0:
+            raise ValueError("backoff_base_seconds must not be negative")
+        from datetime import timedelta
+
+        reclaimed: list[dict[str, Any]] = []
+        with self._lock:
+            now = self._datetime.now(self._timezone.utc)
+            expired = [
+                row
+                for row in self._rows.values()
+                if row["state"] == TaskStatus.RUNNING.value
+                and row["lease_expires_at"] is not None
+                and self._datetime.fromisoformat(row["lease_expires_at"]) <= now
+            ]
+            expired.sort(key=lambda item: (item["lease_expires_at"], item["id"]))
+            for row in expired[:limit]:
+                previous_worker = row["lease_owner"]
+                if row["cancel_requested_at"] is not None:
+                    target, event, error = TaskStatus.CANCELLED, "TASK_CANCELLED", None
+                elif row["attempt"] >= row.get("max_attempts", 3):
+                    target, event = TaskStatus.FAILED, "TASK_FAILED"
+                    error = {
+                        "code": "MAX_ATTEMPTS_EXCEEDED",
+                        "attempt": row["attempt"],
+                        "reason": "worker_lease_expired",
+                    }
+                else:
+                    target, event = TaskStatus.PENDING, "LEASE_EXPIRED_RECLAIMED"
+                    error = {"code": "WORKER_LEASE_EXPIRED", "attempt": row["attempt"]}
+                TaskStateMachine.assert_transition(row["state"], target)
+                delay = min(300.0, backoff_base_seconds * (2 ** max(0, row["attempt"] - 1)))
+                row["state"] = target.value
+                row["error"] = error
+                row["lease_owner"] = None
+                row["lease_expires_at"] = None
+                row["available_at"] = (now + timedelta(seconds=delay)).isoformat()
+                row["version"] += 1
+                row["updated_at"] = now.isoformat()
+                if target in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+                    row["finished_at"] = now.isoformat()
+                self.events.append(
+                    {
+                        "task_id": row["id"],
+                        "event_type": event,
+                        "from_state": TaskStatus.RUNNING.value,
+                        "to_state": target.value,
+                        "task_version": row["version"],
+                        "previous_worker_id": previous_worker,
+                        "attempt": row["attempt"],
+                        "backoff_seconds": delay,
+                    }
+                )
+                reclaimed.append(dict(row))
+        return reclaimed
+
+    def schedule_retry(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        delay_seconds: float,
+        error: dict[str, Any],
+    ) -> dict[str, Any]:
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds must not be negative")
+        from datetime import timedelta
+
+        with self._lock:
+            key = next((key for key in self._rows if key[2] == task_id), None)
+            row = self._rows.get(key) if key else None
+            self._validate_memory_lease(row, worker_id, fencing_token)
+            if row["cancel_requested_at"] is not None:
+                raise CancellationRequested
+            exhausted = row["attempt"] >= row.get("max_attempts", 3)
+            target = TaskStatus.FAILED if exhausted else TaskStatus.PENDING
+            TaskStateMachine.assert_transition(row["state"], target)
+            now = self._datetime.now(self._timezone.utc)
+            row["state"] = target.value
+            row["error"] = error
+            row["lease_owner"] = None
+            row["lease_expires_at"] = None
+            row["available_at"] = (
+                now + timedelta(seconds=0 if exhausted else delay_seconds)
+            ).isoformat()
+            row["version"] += 1
+            row["updated_at"] = now.isoformat()
+            if exhausted:
+                row["finished_at"] = now.isoformat()
+            self.events.append(
+                {
+                    "task_id": row["id"],
+                    "event_type": "TASK_FAILED" if exhausted else "TASK_RETRY_SCHEDULED",
+                    "from_state": TaskStatus.RUNNING.value,
+                    "to_state": target.value,
+                    "task_version": row["version"],
+                    "worker_id": worker_id,
+                    "attempt": row["attempt"],
+                    "delay_seconds": 0 if exhausted else delay_seconds,
+                }
+            )
+            return dict(row)
+

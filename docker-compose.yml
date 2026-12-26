@@ -14,6 +14,7 @@ services:
       - ./migrations/003_worker_lease.sql:/docker-entrypoint-initdb.d/003_worker_lease.sql:ro
       - ./migrations/004_task_checkpoints.sql:/docker-entrypoint-initdb.d/004_task_checkpoints.sql:ro
       - ./migrations/005_tool_execution_ledger.sql:/docker-entrypoint-initdb.d/005_tool_execution_ledger.sql:ro
+      - ./migrations/006_task_recovery.sql:/docker-entrypoint-initdb.d/006_task_recovery.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
       interval: 5s

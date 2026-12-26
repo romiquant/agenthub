@@ -122,3 +122,27 @@ class WorkerService:
             worker_id,
             fencing_token,
         )
+
+    def reclaim_expired(self, *, backoff_base_seconds: float = 0.0) -> list[dict[str, Any]]:
+        return self._repository.reclaim_expired_leases(
+            backoff_base_seconds=backoff_base_seconds
+        )
+
+    def schedule_retry(
+        self,
+        task_id: UUID,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        delay_seconds: float,
+        error: dict[str, Any],
+    ) -> dict[str, Any]:
+        self._validate_worker_id(worker_id)
+        return self._repository.schedule_retry(
+            task_id,
+            worker_id,
+            fencing_token,
+            delay_seconds=delay_seconds,
+            error=error,
+        )
+

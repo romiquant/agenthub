@@ -70,7 +70,7 @@ def submit_task(
     service: TaskService = Depends(get_task_service),
 ):
     try:
-        return service.submit(principal, body.task_type, body.input)
+        return service.submit(principal, body.task_type, body.input, max_attempts=body.max_attempts)
     except psycopg.Error:
         logger.exception("task submission failed")
         raise HTTPException(status_code=503, detail="Task persistence is unavailable") from None

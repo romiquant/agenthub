@@ -29,9 +29,13 @@ class TaskService:
         principal: Principal,
         task_type: str,
         task_input: dict[str, Any],
+        *,
+        max_attempts: int = 3,
     ) -> dict[str, Any]:
         return self._public_task(
-            self._repository.create_task(principal, task_type, task_input)
+            self._repository.create_task(
+                principal, task_type, task_input, max_attempts=max_attempts
+            )
         )
 
     def get(self, principal: Principal, task_id: UUID) -> dict[str, Any]:

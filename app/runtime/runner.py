@@ -16,6 +16,7 @@ from app.runtime.tool_ledger import (
     ToolOutcome,
     fingerprint_request,
 )
+from app.runtime.state import TaskStatus
 from app.runtime.worker import WorkerService
 
 
@@ -25,6 +26,44 @@ class TaskCancellationRequested(Exception):
 
 class WorkerLeaseLost(Exception):
     """Raised by a handler context after its lease can no longer be renewed."""
+
+
+class RetryableTaskError(Exception):
+    """Raised by a handler for a transient failure that may succeed on retry.
+
+    Only the stable error code is persisted; raw messages never reach the
+    task record. The Runtime schedules the next attempt with exponential
+    backoff until the task's max_attempts is exhausted.
+    """
+
+    def __init__(self, code: str = "RETRYABLE_FAILURE"):
+        super().__init__(code)
+        self.code = code[:128]
+
+
+class RetryPolicy:
+    """Exponential backoff for retryable handler failures."""
+
+    def __init__(
+        self,
+        *,
+        base_delay_seconds: float = 5.0,
+        max_delay_seconds: float = 300.0,
+        multiplier: float = 2.0,
+    ):
+        if base_delay_seconds < 0 or max_delay_seconds < base_delay_seconds:
+            raise ValueError("invalid retry delay bounds")
+        if multiplier < 1:
+            raise ValueError("retry multiplier must be at least 1")
+        self.base_delay_seconds = base_delay_seconds
+        self.max_delay_seconds = max_delay_seconds
+        self.multiplier = multiplier
+
+    def delay_for_attempt(self, attempt: int) -> float:
+        return min(
+            self.max_delay_seconds,
+            self.base_delay_seconds * (self.multiplier ** max(0, attempt - 1)),
+        )
 
 
 class TaskHandler(Protocol):
@@ -66,6 +105,7 @@ class WorkerExecutionContext:
         lease_lost: threading.Event,
         tool_ledger: ToolExecutionLedger | None = None,
         memory_service: MemoryService | None = None,
+        resume_checkpoint: dict[str, Any] | None = None,
     ):
         self._worker = worker
         self._worker_id = worker_id
@@ -76,6 +116,19 @@ class WorkerExecutionContext:
         self._lease_lost = lease_lost
         self._tool_ledger = tool_ledger
         self._memory_service = memory_service
+        self.resume_checkpoint = resume_checkpoint
+
+    @property
+    def resume_state(self) -> dict[str, Any] | None:
+        """Payload of the latest checkpoint from a previous attempt, if any."""
+        if not self.resume_checkpoint:
+            return None
+        payload = self.resume_checkpoint.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    @property
+    def is_resumed(self) -> bool:
+        return self.resume_state is not None and self.attempt > 1
 
     def _memory_principal(self) -> Principal:
         if self._memory_service is None:
@@ -245,6 +298,37 @@ class WorkerExecutionContext:
             error=error,
         )
 
+    def list_unknown_tool_calls(self) -> list[dict[str, Any]]:
+        self.ensure_active()
+        if self._tool_ledger is None:
+            raise RuntimeError("Tool Execution Ledger is not configured for this Worker")
+        return self._tool_ledger.list_unknown_calls(
+            self._task_id, self._worker_id, self._fencing_token
+        )
+
+    def reconcile_tool_call(
+        self,
+        *,
+        tool_call_id: str,
+        outcome: str,
+        result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+        resolution_source: str = "external_reconciliation",
+    ) -> dict[str, Any]:
+        self.ensure_active()
+        if self._tool_ledger is None:
+            raise RuntimeError("Tool Execution Ledger is not configured for this Worker")
+        return self._tool_ledger.reconcile_call(
+            self._task_id,
+            self._worker_id,
+            self._fencing_token,
+            tool_call_id=tool_call_id,
+            outcome=outcome,
+            result=result,
+            error=error,
+            resolution_source=resolution_source,
+        )
+
 
 class WorkerLoop:
     """Single-task-at-a-time polling loop with lease heartbeat and handler dispatch."""
@@ -258,6 +342,8 @@ class WorkerLoop:
         heartbeat_interval: float = 10.0,
         tool_ledger: ToolExecutionLedger | None = None,
         memory_service: MemoryService | None = None,
+        retry_policy: RetryPolicy | None = None,
+        recovery_backoff_seconds: float = 0.0,
     ):
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker_id must contain 1 to 128 characters")
@@ -269,6 +355,8 @@ class WorkerLoop:
         self._heartbeat_interval = heartbeat_interval
         self._tool_ledger = tool_ledger
         self._memory_service = memory_service
+        self._retry_policy = retry_policy or RetryPolicy()
+        self._recovery_backoff_seconds = recovery_backoff_seconds
         self._logger = logging.getLogger("agenthub.runtime.worker")
 
     def _heartbeat_loop(
@@ -333,6 +421,12 @@ class WorkerLoop:
         return {"status": "failed", "task": result, "error": error}
 
     def run_once(self) -> dict[str, Any]:
+        try:
+            self._worker.reclaim_expired(
+                backoff_base_seconds=self._recovery_backoff_seconds
+            )
+        except Exception:
+            self._logger.warning("expired-lease reclamation failed", exc_info=True)
         task = self._worker.claim_next(self._worker_id)
         if task is None:
             return {"status": "idle"}
@@ -370,6 +464,14 @@ class WorkerLoop:
             name=f"agenthub-heartbeat-{task_id}",
             daemon=True,
         )
+        resume_checkpoint = None
+        if int(task.get("attempt", 1)) > 1:
+            try:
+                resume_checkpoint = self._worker.get_latest_checkpoint(
+                    task_id, self._worker_id, fencing_token
+                )
+            except LeaseLost:
+                return {"status": "lease_lost", "task_id": str(task_id)}
         context = WorkerExecutionContext(
             self._worker,
             self._worker_id,
@@ -378,6 +480,7 @@ class WorkerLoop:
             lease_lost,
             self._tool_ledger,
             self._memory_service,
+            resume_checkpoint=resume_checkpoint,
         )
         heartbeat.start()
 
@@ -404,6 +507,38 @@ class WorkerLoop:
 
         if isinstance(handler_error, WorkerLeaseLost):
             return {"status": "lease_lost", "task_id": str(task_id)}
+
+        if isinstance(handler_error, RetryableTaskError):
+            delay = self._retry_policy.delay_for_attempt(int(task.get("attempt", 1)))
+            try:
+                updated = self._worker.schedule_retry(
+                    task_id,
+                    self._worker_id,
+                    fencing_token,
+                    delay_seconds=delay,
+                    error={
+                        "code": handler_error.code,
+                        "error_type": type(handler_error).__name__,
+                    },
+                )
+            except CancellationRequested:
+                try:
+                    return self._acknowledge_cancel(task_id, fencing_token)
+                except (LeaseLost, ValueError):
+                    return {"status": "lease_lost", "task_id": str(task_id)}
+            except LeaseLost:
+                return {"status": "lease_lost", "task_id": str(task_id)}
+            if updated["state"] == TaskStatus.FAILED.value:
+                return {
+                    "status": "failed",
+                    "task": updated,
+                    "error": updated.get("error"),
+                }
+            return {
+                "status": "retry_scheduled",
+                "task": updated,
+                "delay_seconds": delay,
+            }
 
         if handler_error is not None:
             try:

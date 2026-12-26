@@ -16,6 +16,7 @@ _ALLOWED_TRANSITIONS = {
     TaskStatus.PENDING: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
     TaskStatus.RUNNING: frozenset(
         {
+            TaskStatus.PENDING,
             TaskStatus.WAITING_APPROVAL,
             TaskStatus.SUCCEEDED,
             TaskStatus.FAILED,

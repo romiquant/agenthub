@@ -39,6 +39,7 @@ def create_runtime_schema():
         migrations_dir / "003_worker_lease.sql",
         migrations_dir / "004_task_checkpoints.sql",
         migrations_dir / "005_tool_execution_ledger.sql",
+        migrations_dir / "006_task_recovery.sql",
     ]
     connection_info = {
         "host": settings.postgres_host,
@@ -599,3 +600,87 @@ def test_postgres_tool_ledger_rejects_expired_lease_completion():
             result={"issue_key": "OPS-123"},
         )
     assert _tool_ledger_count(task["id"]) == 1
+
+
+def test_postgres_expired_lease_reclaimed_and_resumed_with_checkpoint():
+    repository = PostgresTaskRepository(get_settings())
+    settings = get_settings()
+    owner = Principal(tenant_id="runtime-recovery-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "recover"})
+    claimed = repository.claim_next("worker-a", lease_seconds=30)
+    assert claimed is not None and claimed["attempt"] == 1
+    repository.save_checkpoint(
+        UUID(task["id"]),
+        "worker-a",
+        claimed["fencing_token"],
+        "agent_state",
+        1,
+        {"stage": "tool_done"},
+    )
+    with psycopg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        dbname=settings.postgres_db,
+        user=settings.postgres_user,
+        password=settings.postgres_password,
+    ) as connection:
+        connection.execute(
+            "UPDATE agent_tasks SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' "
+            "WHERE id = %s",
+            (task["id"],),
+        )
+    reclaimed = repository.reclaim_expired_leases()
+    assert [item["id"] for item in reclaimed] == [task["id"]]
+    assert reclaimed[0]["state"] == TaskStatus.PENDING.value
+
+    resumed = repository.claim_next("worker-b", lease_seconds=30)
+    assert resumed is not None
+    assert resumed["attempt"] == 2
+    assert resumed["fencing_token"] > claimed["fencing_token"]
+    checkpoint = repository.get_latest_checkpoint(
+        UUID(task["id"]), "worker-b", resumed["fencing_token"]
+    )
+    assert checkpoint["payload"] == {"stage": "tool_done"}
+
+
+def test_postgres_unknown_tool_call_reconciliation():
+    repository = PostgresTaskRepository(get_settings())
+    ledger = ToolExecutionLedger(get_settings())
+    owner = Principal(tenant_id="runtime-recovery-test", user_id=f"user-{uuid4().hex}")
+    task = repository.create_task(owner, "skill_execution", {"prompt": "reconcile"})
+    claimed = repository.claim_next("ledger-worker", lease_seconds=30)
+    assert claimed is not None
+    ledger.begin_call(
+        UUID(task["id"]),
+        "ledger-worker",
+        claimed["fencing_token"],
+        tool_call_id="call-unknown",
+        tool_name="echo.run",
+        idempotency_key="task:call-unknown",
+        side_effect_class="NON_IDEMPOTENT_WRITE",
+        idempotency_supported=False,
+        request_fingerprint=fingerprint_request({"value": "v"}),
+    )
+    ledger.complete_call(
+        UUID(task["id"]),
+        "ledger-worker",
+        claimed["fencing_token"],
+        tool_call_id="call-unknown",
+        outcome="UNKNOWN",
+        error={"code": "TIMEOUT"},
+    )
+    unknown = ledger.list_unknown_calls(
+        UUID(task["id"]), "ledger-worker", claimed["fencing_token"]
+    )
+    assert [item["tool_call_id"] for item in unknown] == ["call-unknown"]
+    reconciled = ledger.reconcile_call(
+        UUID(task["id"]),
+        "ledger-worker",
+        claimed["fencing_token"],
+        tool_call_id="call-unknown",
+        outcome="SUCCEEDED",
+        result={"confirmed": True},
+        resolution_source="provider_status_api",
+    )
+    assert reconciled["status"] == "SUCCEEDED"
+
