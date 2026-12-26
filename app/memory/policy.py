@@ -40,7 +40,7 @@ class MemoryConfirmationRequired(Exception):
 
     def __init__(self, memory_type: MemoryType):
         super().__init__("Runtime-recommended memory requires user confirmation")
-        self.memory_type = memory_type
+        self.memory_type = MemoryType(memory_type)
 
     def response(self) -> dict[str, str]:
         return {

@@ -71,6 +71,7 @@ class GitHubConnector:
             timeout=httpx.Timeout(timeout_seconds),
             transport=transport,
             follow_redirects=False,
+            trust_env=False,
         )
 
     def register(self, registry: ConnectorRegistry) -> None:
