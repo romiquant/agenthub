@@ -40,6 +40,8 @@ jobs:
         run: docker compose config --quiet
       - name: Unit and API tests
         run: pytest -m "not integration and not postgres"
+      - name: Offline evaluation gate
+        run: python -m app.eval --check --no-write
       - name: PostgreSQL advisory-lock tests
         env:
           RUN_POSTGRES_LOCK_TESTS: "1"
