@@ -12,7 +12,14 @@ import logging
 import time
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.agent.context import (
     ContextBudget,
@@ -43,6 +50,11 @@ class PlanStep(BaseModel):
     title: str = Field(min_length=1, max_length=512)
     tool_name: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def _args_null_to_empty(cls, v: Any) -> Any:
+        return {} if v is None else v
 
 
 class Plan(BaseModel):
@@ -77,6 +89,11 @@ class TodoItem(BaseModel):
     tool_name: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def _args_null_to_empty(cls, v: Any) -> Any:
+        return {} if v is None else v
+
 
 class AgentDecision(BaseModel):
     """One turn of the outer agent loop.
@@ -97,6 +114,30 @@ class AgentDecision(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
     final_answer: FinalAnswer | None = None
+
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def _args_null_to_empty(cls, v: Any) -> Any:
+        return {} if v is None else v
+
+    @model_validator(mode="before")
+    @classmethod
+    def _wrap_flat_final_answer(cls, data: Any) -> Any:
+        # Some models emit the final answer's fields at the top level
+        # instead of nested under "final_answer"; normalize that shape.
+        if (
+            isinstance(data, dict)
+            and data.get("action") == "final"
+            and not data.get("final_answer")
+            and "summary" in data
+        ):
+            data = dict(data)
+            data["final_answer"] = {
+                "summary": data.pop("summary"),
+                "findings": data.pop("findings", []),
+                "evidence": data.pop("evidence", []),
+            }
+        return data
 
 
 # Backwards-compatible alias for older imports.
