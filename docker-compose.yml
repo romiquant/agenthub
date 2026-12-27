@@ -6,16 +6,18 @@ services:
       POSTGRES_USER: agenthub
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
     ports:
-      - "5432:5432"
+      # host 5432 已被 dep-postgres（host 网络）占用；映射到 5433。
+      # api/worker 走 compose 内部网络 postgres:5432，不受影响。
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./migrations/001_enable_vector.sql:/docker-entrypoint-initdb.d/001_enable_vector.sql:ro
-      - ./migrations/002_agent_runtime.sql:/docker-entrypoint-initdb.d/002_agent_runtime.sql:ro
-      - ./migrations/003_worker_lease.sql:/docker-entrypoint-initdb.d/003_worker_lease.sql:ro
-      - ./migrations/004_task_checkpoints.sql:/docker-entrypoint-initdb.d/004_task_checkpoints.sql:ro
-      - ./migrations/005_tool_execution_ledger.sql:/docker-entrypoint-initdb.d/005_tool_execution_ledger.sql:ro
-      - ./migrations/006_task_recovery.sql:/docker-entrypoint-initdb.d/006_task_recovery.sql:ro
-      - ./migrations/007_knowledge_base.sql:/docker-entrypoint-initdb.d/007_knowledge_base.sql:ro
+      - ./migrations/001_enable_vector.sql:/docker-entrypoint-initdb.d/001_enable_vector.sql:ro,z
+      - ./migrations/002_agent_runtime.sql:/docker-entrypoint-initdb.d/002_agent_runtime.sql:ro,z
+      - ./migrations/003_worker_lease.sql:/docker-entrypoint-initdb.d/003_worker_lease.sql:ro,z
+      - ./migrations/004_task_checkpoints.sql:/docker-entrypoint-initdb.d/004_task_checkpoints.sql:ro,z
+      - ./migrations/005_tool_execution_ledger.sql:/docker-entrypoint-initdb.d/005_tool_execution_ledger.sql:ro,z
+      - ./migrations/006_task_recovery.sql:/docker-entrypoint-initdb.d/006_task_recovery.sql:ro,z
+      - ./migrations/007_knowledge_base.sql:/docker-entrypoint-initdb.d/007_knowledge_base.sql:ro,z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
       interval: 5s
