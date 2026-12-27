@@ -24,12 +24,15 @@ logger = logging.getLogger("agenthub.agent")
 def create_llm_provider(settings: Settings) -> LLMProvider:
     mode = settings.llm_mode.lower()
     api_key = settings.llm_api_key or settings.openai_api_key
-    if mode == "fake" or (mode == "auto" and not api_key):
+    if mode == "fake":
         logger.info("using deterministic fake LLM provider (offline mode)")
         return FakeLLMProvider()
     if mode in {"auto", "openai"}:
         if not api_key:
-            raise ValueError("LLM_MODE=openai requires LLM_API_KEY or OPENAI_API_KEY")
+            raise ValueError(
+                "no LLM API key configured: set LLM_API_KEY or OPENAI_API_KEY "
+                "(or LLM_MODE=fake for the offline eval provider)"
+            )
         return OpenAICompatibleProvider(
             api_key=api_key,
             model=settings.llm_model,

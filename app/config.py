@@ -55,8 +55,9 @@ class Settings(BaseSettings):
     github_allowed_repositories: str = ""
     github_timeout_seconds: float = 10.0
 
-    # Agent runtime / LLM. llm_mode: "auto" (OpenAI-compatible when a key is
-    # configured, deterministic fake otherwise), "fake", or "openai".
+    # Agent runtime / LLM. llm_mode: "auto"/"openai" require an API key
+    # (LLM_API_KEY or OPENAI_API_KEY) and fail fast without one; "fake" is
+    # the explicit deterministic offline provider for the eval gate.
     llm_mode: str = "auto"
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-5-mini"
