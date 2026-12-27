@@ -804,6 +804,50 @@ class PostgresTaskRepository:
         )
 
 
+    # -- observability / audit (tenant-scoped, read-only) ----------------
+    def list_checkpoints(
+        self, tenant_id: str, task_id: UUID, limit: int = 200
+    ) -> list[dict[str, Any]] | None:
+        """Checkpoint history for one task; None when the task is not in
+        this tenant (cross-tenant reads look like not-found)."""
+        with self._connection() as connection:
+            task = connection.execute(
+                "SELECT id FROM agent_tasks WHERE id=%s AND tenant_id=%s",
+                (task_id, tenant_id),
+            ).fetchone()
+            if task is None:
+                return None
+            rows = connection.execute(
+                """
+                SELECT * FROM agent_task_checkpoints
+                WHERE task_id=%s AND tenant_id=%s
+                ORDER BY attempt, sequence LIMIT %s
+                """,
+                (task_id, tenant_id, limit),
+            ).fetchall()
+        return [self._serialize_checkpoint(row) for row in rows]
+
+    def task_summary(self, tenant_id: str) -> dict[str, Any]:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE state='SUCCEEDED') AS succeeded,
+                    COUNT(*) FILTER (WHERE state='FAILED') AS failed,
+                    COUNT(*) FILTER (WHERE state='CANCELLED') AS cancelled,
+                    AVG((result->>'turns')::float)
+                        FILTER (WHERE result ? 'turns') AS avg_turns,
+                    COALESCE(SUM(jsonb_array_length(
+                        COALESCE(result->'denied_tool_calls', '[]'::jsonb)
+                    )), 0) AS denied_tool_calls
+                FROM agent_tasks WHERE tenant_id=%s
+                """,
+                (tenant_id,),
+            ).fetchone()
+        return dict(row)
+
+
 class InMemoryTaskRepository:
     """Thread-safe in-memory task repository for unit and API tests."""
 
@@ -1211,3 +1255,45 @@ class InMemoryTaskRepository:
             )
             return dict(row)
 
+
+    # -- observability / audit (tenant-scoped, read-only) ----------------
+    def list_checkpoints(
+        self, tenant_id: str, task_id: UUID, limit: int = 200
+    ) -> list[dict[str, Any]] | None:
+        with self._lock:
+            exists = any(
+                key[0] == tenant_id and key[2] == task_id for key in self._rows
+            )
+            if not exists:
+                return None
+            rows = [
+                dict(item)
+                for item in self.checkpoints.get(task_id, [])
+                if item["tenant_id"] == tenant_id
+            ]
+            rows.sort(key=lambda r: (r["attempt"], r["sequence"]))
+            return rows[:limit]
+
+    def task_summary(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            rows = [
+                row for (tenant, _user, _id), row in self._rows.items()
+                if tenant == tenant_id
+            ]
+            turns = [
+                float(row["result"]["turns"])
+                for row in rows
+                if isinstance(row.get("result"), dict)
+                and row["result"].get("turns") is not None
+            ]
+            return {
+                "total": len(rows),
+                "succeeded": sum(r["state"] == "SUCCEEDED" for r in rows),
+                "failed": sum(r["state"] == "FAILED" for r in rows),
+                "cancelled": sum(r["state"] == "CANCELLED" for r in rows),
+                "avg_turns": (sum(turns) / len(turns)) if turns else None,
+                "denied_tool_calls": sum(
+                    len((row.get("result") or {}).get("denied_tool_calls") or [])
+                    for row in rows
+                ),
+            }

@@ -1,21 +1,44 @@
+import json as _json
 import logging
 from contextlib import asynccontextmanager
 from uuid import UUID
 
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.auth import Principal, get_principal
+from app.channels.repository import ApprovalNotFound, ConversationNotFound
+from app.channels.schemas import (
+    AdminBindRequest,
+    ApprovalCreateRequest,
+    ApprovalDecisionRequest,
+    BindingCodeRequest,
+    ConversationCreateRequest,
+    FeishuBindRequest,
+    MessageCreateRequest,
+    UserCreateRequest,
+    UserUpdateRequest,
+)
+from app.channels.service import (
+    ApprovalRejected,
+    ConversationService,
+    PermissionDenied,
+)
+from app.identity import BindingConflict, IdentityError, IdentityService, UserNotFound
 from app.config import get_settings
 from app.agent.skill_registry import SkillError
 from app.dependencies import (
+    get_conversation_service,
+    get_identity_service,
     get_knowledge_service,
+    get_observability_service,
     get_memory_service,
     get_skill_registry,
     get_task_service,
 )
 from app.memory.lock import FactLockUnavailable
+from app.observability import init_observability, shutdown_observability
 from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
 from app.memory.policy import MemoryConfirmationRequired, MemoryWriteRejected
 from app.runtime.repository import TaskNotFound
@@ -37,6 +60,7 @@ logger = logging.getLogger("agenthub.memory")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("starting AgentHub Memory Service")
+    init_observability(settings)
     try:
         yield
     finally:
@@ -50,11 +74,36 @@ async def lifespan(app: FastAPI):
             get_task_service.cache_clear()
             get_knowledge_service.cache_clear()
             get_skill_registry.cache_clear()
+            get_conversation_service.cache_clear()
+            get_identity_service.cache_clear()
+            get_observability_service.cache_clear()
+            shutdown_observability()
             logger.info("stopping AgentHub Memory Service")
 
 
 settings = get_settings()
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+
+
+def get_current_principal(
+    principal: Principal = Depends(get_principal),
+    identity: IdentityService = Depends(get_identity_service),
+) -> Principal:
+    """JWT subject resolved against the users table (role from record).
+
+    Channel/user/binding APIs require a known, active user: Web Chat
+    must name its user, there is no anonymous conversation. Unknown
+    subjects are refused unless AUTH_AUTO_PROVISION_USERS is on (dev).
+    """
+    try:
+        return identity.resolve_principal(principal)
+    except IdentityError as exc:
+        raise HTTPException(status_code=403, detail=exc.reason) from None
+
+
+def require_admin(principal: Principal) -> None:
+    if principal.role != "admin":
+        raise HTTPException(status_code=403, detail="admin_required")
 
 
 @app.middleware("http")
@@ -404,6 +453,318 @@ def get_skill(
     except SkillError:
         raise HTTPException(status_code=404, detail="Skill not found") from None
     return skill.definition.public_dict(include_prompt=principal.role == "admin")
+
+
+
+# -- channel layer: conversations / Web Chat / approvals -------------------
+
+
+@app.post(f"{settings.api_prefix}/conversations", tags=["channels"])
+def create_conversation(
+    body: ConversationCreateRequest,
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    try:
+        return service.create_conversation(principal, body.channel, body.title)
+    except PermissionDenied:
+        raise HTTPException(status_code=403, detail="viewer_read_only") from None
+
+
+@app.get(f"{settings.api_prefix}/conversations", tags=["channels"])
+def list_conversations(
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    return {"conversations": service.list_conversations(principal)}
+
+
+@app.get(f"{settings.api_prefix}/conversations/{{conversation_id}}/messages", tags=["channels"])
+def list_messages(
+    conversation_id: UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    try:
+        return {"messages": service.history(principal, conversation_id, limit, offset)}
+    except ConversationNotFound:
+        raise HTTPException(status_code=404, detail="Conversation not found") from None
+
+
+@app.post(
+    f"{settings.api_prefix}/conversations/{{conversation_id}}/messages",
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["channels"],
+)
+def post_message(
+    conversation_id: UUID,
+    body: MessageCreateRequest,
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    try:
+        return service.post_message(
+            principal, conversation_id, body.content, body.channel_message_id
+        )
+    except ConversationNotFound:
+        raise HTTPException(status_code=404, detail="Conversation not found") from None
+    except PermissionDenied:
+        raise HTTPException(status_code=403, detail="viewer_read_only") from None
+
+
+@app.get(f"{settings.api_prefix}/conversations/{{conversation_id}}/events", tags=["channels"])
+def conversation_events(
+    conversation_id: UUID,
+    request: Request,
+    task_id: UUID | None = Query(default=None),
+    since: str | None = Query(default=None),
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    """SSE stream: token / tool_start / tool_end / approval_required /
+    done / error. Resume with Last-Event-ID header or ?since=<event id>."""
+    last_event_id = since or request.headers.get("last-event-id")
+
+    def stream():
+        try:
+            for event in service.events(
+                principal, conversation_id, task_id=task_id, since=last_event_id
+            ):
+                yield (
+                    f"id: {event['id']}\n"
+                    f"event: {event['event']}\n"
+                    f"data: {_json.dumps(event['data'], ensure_ascii=False, default=str)}\n\n"
+                )
+        except ConversationNotFound:
+            yield "event: error\ndata: {\"detail\": \"Conversation not found\"}\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.post(f"{settings.api_prefix}/approvals", tags=["channels"])
+def create_approval(
+    body: ApprovalCreateRequest,
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    try:
+        return service.create_approval(
+            principal,
+            UUID(body.conversation_id) if body.conversation_id else None,
+            body.proposal,
+        )
+    except ConversationNotFound:
+        raise HTTPException(status_code=404, detail="Conversation not found") from None
+
+
+@app.post(f"{settings.api_prefix}/approvals/{{approval_id}}/decision", tags=["channels"])
+def decide_approval(
+    approval_id: UUID,
+    body: ApprovalDecisionRequest,
+    principal: Principal = Depends(get_current_principal),
+    service: ConversationService = Depends(get_conversation_service),
+):
+    try:
+        return service.decide_approval(
+            principal, approval_id, body.token, body.decision,
+            actor_external_id=body.actor_external_id,
+        )
+    except ApprovalNotFound:
+        raise HTTPException(status_code=404, detail="Approval not found") from None
+    except ApprovalRejected as exc:
+        raise HTTPException(status_code=409, detail=exc.reason) from None
+
+
+
+# -- identity: users / channel bindings ------------------------------------
+
+
+@app.get(f"{settings.api_prefix}/users/me", tags=["identity"])
+def get_me(
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    return identity.get_user(principal.tenant_id, principal.user_id)
+
+
+@app.post(f"{settings.api_prefix}/users", tags=["identity"])
+def create_user(
+    body: UserCreateRequest,
+    principal: Principal = Depends(get_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    """Admin creates users. Bootstrap: when the tenant has no users yet,
+    the first authenticated caller may create their own admin record."""
+    if identity.has_any_user(principal.tenant_id):
+        resolved = get_current_principal(principal, identity)
+        require_admin(resolved)
+    elif body.user_id != principal.user_id:
+        raise HTTPException(status_code=403, detail="bootstrap_self_only")
+    try:
+        return identity.create_user(
+            principal.tenant_id, body.user_id, body.display_name, body.role
+        )
+    except IdentityError as exc:
+        raise HTTPException(status_code=422, detail=exc.reason) from None
+
+
+@app.get(f"{settings.api_prefix}/users", tags=["identity"])
+def list_users(
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    require_admin(principal)
+    return {"users": identity.list_users(principal.tenant_id)}
+
+
+@app.patch(f"{settings.api_prefix}/users/{{user_id}}", tags=["identity"])
+def update_user(
+    user_id: str,
+    body: UserUpdateRequest,
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    require_admin(principal)
+    try:
+        return identity.update_user(
+            principal.tenant_id, user_id,
+            body.model_dump(exclude_none=True),
+        )
+    except UserNotFound:
+        raise HTTPException(status_code=404, detail="User not found") from None
+    except IdentityError as exc:
+        raise HTTPException(status_code=422, detail=exc.reason) from None
+
+
+@app.post(f"{settings.api_prefix}/bindings/code", tags=["identity"])
+def issue_binding_code(
+    body: BindingCodeRequest,
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    """One-time code the user sends to the Feishu bot to bind open_id."""
+    try:
+        return identity.issue_binding_code(principal, body.channel)
+    except IdentityError as exc:
+        raise HTTPException(status_code=403, detail=exc.reason) from None
+
+
+@app.post(f"{settings.api_prefix}/bindings/feishu", tags=["identity"])
+def bind_feishu(
+    body: FeishuBindRequest,
+    identity: IdentityService = Depends(get_identity_service),
+):
+    """Redeem a binding code for a Feishu open_id.
+
+    The code itself is the credential (one-time, short TTL, hashed at
+    rest); the Feishu adapter calls the same service method in-process.
+    """
+    try:
+        principal = identity.bind_with_code("feishu", body.external_id, body.code)
+    except BindingConflict:
+        raise HTTPException(status_code=409, detail="binding_conflict") from None
+    except IdentityError as exc:
+        raise HTTPException(status_code=403, detail=exc.reason) from None
+    return {
+        "channel": "feishu", "external_id": body.external_id,
+        "tenant_id": principal.tenant_id, "user_id": principal.user_id,
+    }
+
+
+@app.get(f"{settings.api_prefix}/bindings", tags=["identity"])
+def list_bindings(
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    return {"bindings": identity.list_bindings(principal)}
+
+
+@app.delete(f"{settings.api_prefix}/bindings/{{channel}}/{{external_id}}",
+            tags=["identity"])
+def delete_binding(
+    channel: str,
+    external_id: str,
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    if not identity.unbind(principal, channel, external_id):
+        raise HTTPException(status_code=404, detail="Binding not found")
+    return {"unbound": True, "channel": channel, "external_id": external_id}
+
+
+@app.post(f"{settings.api_prefix}/bindings/admin", tags=["identity"])
+def admin_bind(
+    body: AdminBindRequest,
+    principal: Principal = Depends(get_current_principal),
+    identity: IdentityService = Depends(get_identity_service),
+):
+    """Admin pre-binds an employee open_id without a code round-trip."""
+    require_admin(principal)
+    try:
+        return identity.admin_bind(
+            principal.tenant_id, body.user_id, body.channel, body.external_id
+        )
+    except UserNotFound:
+        raise HTTPException(status_code=404, detail="User not found") from None
+    except BindingConflict:
+        raise HTTPException(status_code=409, detail="binding_conflict") from None
+
+
+# -- observability: aggregate metrics + audit reads -------------------------
+
+
+def _require_not_viewer(principal: Principal) -> None:
+    if principal.role == "viewer":
+        raise HTTPException(status_code=403, detail="viewer_read_only")
+
+
+@app.get(f"{settings.api_prefix}/observability/summary", tags=["observability"])
+def observability_summary(
+    principal: Principal = Depends(get_current_principal),
+    service=Depends(get_observability_service),
+):
+    _require_not_viewer(principal)
+    return service.summary(principal)
+
+
+@app.get(
+    f"{settings.api_prefix}/tasks/{{task_id}}/checkpoints",
+    tags=["observability"],
+)
+def task_checkpoints(
+    task_id: UUID,
+    limit: int = Query(default=200, ge=1, le=1000),
+    principal: Principal = Depends(get_current_principal),
+    service=Depends(get_observability_service),
+):
+    _require_not_viewer(principal)
+    try:
+        return {"checkpoints": service.checkpoints(principal, task_id, limit)}
+    except TaskNotFound:
+        raise HTTPException(status_code=404, detail="Task not found") from None
+
+
+@app.get(
+    f"{settings.api_prefix}/tasks/{{task_id}}/tool-executions",
+    tags=["observability"],
+)
+def task_tool_executions(
+    task_id: UUID,
+    limit: int = Query(default=200, ge=1, le=1000),
+    principal: Principal = Depends(get_current_principal),
+    service=Depends(get_observability_service),
+):
+    _require_not_viewer(principal)
+    try:
+        return {
+            "tool_executions": service.tool_executions(
+                principal, task_id, limit
+            )
+        }
+    except TaskNotFound:
+        raise HTTPException(status_code=404, detail="Task not found") from None
 
 
 @app.exception_handler(Exception)

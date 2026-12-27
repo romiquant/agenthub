@@ -145,7 +145,7 @@ def test_langgraph_end_to_end_offline():
         item["payload"]["stage"]
         for item in repository.checkpoints[UUID(task["id"])]
     ]
-    assert stages[0] == "planned"
+    assert stages[0] == "todos_updated"
     assert "tool_observed" in stages
     assert stages[-1] == "reviewed"
 

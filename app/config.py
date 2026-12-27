@@ -19,6 +19,28 @@ class Settings(BaseSettings):
     jwt_algorithm: Literal["HS256"] = "HS256"
     jwt_issuer: str | None = None
     jwt_audience: str | None = None
+    # Identity: unknown JWT subjects are refused on channel/user APIs by
+    # default. Local development only: auto-create a member user record
+    # on first sight. Production provisions users via admin API / IdP.
+    auth_auto_provision_users: bool = False
+    default_tenant_id: str = "default"
+    binding_code_ttl_minutes: int = 10
+    # Feishu channel (single bot). Secrets come from deployment config /
+    # environment only, never from the repository.
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_bot_open_id: str = ""
+
+    # Observability: OTel GenAI spans exported over OTLP/HTTP to Langfuse
+    # (same instance as the atlas agent; keys are deployment-local, never
+    # in the repository). Missing keys disable tracing with a warning.
+    # LANGFUSE_ENVIRONMENT distinguishes AgentHub traces in the shared
+    # instance. Prompt/response content capture is off by default.
+    langfuse_host: str = ""
+    langfuse_public_key: str = Field(default="", repr=False)
+    langfuse_secret_key: str = Field(default="", repr=False)
+    langfuse_environment: str = ""
+    observability_capture_content: bool = False
 
     openai_api_key: str | None = Field(default=None, repr=False)
     mem0_llm_model: str = "gpt-5-mini"

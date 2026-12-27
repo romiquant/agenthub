@@ -306,9 +306,15 @@ def test_skill_allowlist_narrows_runtime_tools():
         {"goal": "Analyze", "repository": "romiquant/agenthub", "paths": ["README.md"]},
     )
     outcome = loop.run_once()
-    # Fake planner wants github.get_file too; the declaration denies it.
-    assert outcome["status"] == "failed"
-    assert github.calls == []
+    # The loop wants github.get_file too; the declaration denies it.
+    # Denied tools never execute, the denial is recorded, and the loop
+    # reroutes (drops the todo) instead of failing outright.
+    assert outcome["status"] == "succeeded"
+    result = outcome["task"]["result"]
+    assert [d["tool_name"] for d in result["denied_tool_calls"]] == [
+        "github.get_file"
+    ]
+    assert github.calls == ["GitHubArguments"]
 
 
 def test_skill_input_validation_structured_error():

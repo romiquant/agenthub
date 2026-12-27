@@ -258,3 +258,19 @@ The current implementation is the internal ledger/repository foundation. It does
 - Polls PostgreSQL directly; no Kafka/Redis queue is introduced.
 
 The WorkerLoop is an internal execution component. It is not added as a Docker Compose process until an actual Skill handler is registered and Connector execution has been wired through the Tool Execution Ledger. See [Worker Process and Handler Contract](worker-process.md).
+
+## 15. Orchestration layer
+
+Skill execution above the task lifecycle is a single agent decision
+loop (`update_todos` / `tool_call` / `final` over a mutable,
+versioned todo plan) with an independent verification step, described
+in [agent execution & recovery](agent-execution.md). The loop is the
+replaceable layer (native hand-written loop or optional LangGraph
+`StateGraph` with agent/verify nodes, compiled without a LangGraph
+checkpointer); governance — Skill allow-list and budgets, ToolRouter
++ Tool Execution Ledger, ACL-scoped knowledge, context budgeting,
+task checkpoints as the single recovery truth — is shared code that
+does not change with the engine. Deterministic bounds cap the loop:
+total turns (`max_steps`, including post-rejection turns), review
+rounds, Skill timeout/token budgets, three-denial fail-closed, and
+no-progress termination.

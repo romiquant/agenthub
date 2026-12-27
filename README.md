@@ -10,18 +10,21 @@ gate.
 
 ## What is implemented
 
-- **Multi-agent execution** — Planner → Executor → Reviewer roles, each
-  constrained by Pydantic structured-output schemas. Plans may only use
-  allow-listed tools; reviewer rejection triggers a bounded revision
-  round. First Skill: `code_analysis` (reads allow-listed GitHub
+- **Agent execution** — a single decision loop (`update_todos` /
+  `tool_call` / `final`) over a mutable, versioned todo plan, plus an
+  independent verification step; each model output is constrained by
+  Pydantic structured-output schemas. Tool errors return as
+  observations so the loop can revise its plan and reroute; denied
+  tools never execute and three denials fail the task; verification
+  rejection re-enters the loop for a bounded number of rounds. First Skill: `code_analysis` (reads allow-listed GitHub
   repositories and produces a reviewed, evidence-cited report), plus a
   generic `agent_execution` Skill. LLM provider abstraction:
   OpenAI-compatible endpoint in production, deterministic fake provider
   offline (`LLM_MODE=auto|openai|fake`), so the full chain runs without
   an API key.
 - **Durable runtime & recovery** — PostgreSQL task state machine, Worker
-  lease + fencing token, append-only checkpoints after planning / every
-  tool observation / every review, expired-lease reclamation with
+  lease + fencing token, append-only checkpoints after every todo update /
+  tool observation or denial / review, expired-lease reclamation with
   backoff, checkpoint resume on the next attempt, retryable-failure
   scheduling with exponential backoff and `max_attempts`, cooperative
   cancellation. Worker process: `python -m app.worker` (compose
@@ -79,6 +82,15 @@ gate.
   4 out-of-scope queries, 10 agent tasks) and `python -m app.eval`
   producing JSON + Markdown reports; `--check` is a CI quality gate.
 
+Web Chat runs as a Streamlit frontend (`webui/`, optional `webui`
+extra) over the channel API/SSE stream. It is a channel adapter only —
+no agent logic, no `app.*` imports — sharing the Conversation Service
+and approval state machine with the Feishu adapter
+(`python -m app.channels.feishu_worker`, optional `feishu` extra):
+one bot for everyone, sender open_id bound to an AgentHub user,
+unbound senders refused. Conversations always belong to a named user
+(users table, admin/member/viewer roles); there is no anonymous chat.
+
 ## Architecture
 
 ```text
@@ -86,15 +98,16 @@ Client -- Bearer JWT (sub + tenant_id) --> FastAPI
   |-- Memory API ------> MemoryService --> Mem0 --> PostgreSQL + pgvector
   |-- Knowledge API ---> KnowledgeService (BM25 + vector + RRF + rerank)
   |                      --> PostgreSQL knowledge_chunks (pgvector + tsvector)
-  `-- Task API --------> PostgreSQL agent_tasks (durable, leased)
+  |-- Task API --------> PostgreSQL agent_tasks (durable, leased)
+  `-- Channel API -----> Conversation Service (Web Chat + Feishu bot)
 
 Worker (python -m app.worker)
-  claim (lease+fencing) -> Planner -> Executor -> Reviewer
+  claim (lease+fencing) -> agent loop (todos/tools) -> verification
        |                       | tool calls
        |                       v
        |                 ToolRouter (allow-list + permission)
        |                       -> Tool Execution Ledger -> Connectors (GitHub, MCP)
-       |-- checkpoints after plan / observation / review (resume on recovery)
+       |-- checkpoints after todo update / observation / review (resume)
        |-- memory reads via policy gate, knowledge via ACL search
        `-- heartbeat, expired-lease reclamation, retry backoff
 
@@ -110,7 +123,19 @@ Design documents: [agent execution & recovery](docs/architecture/agent-execution
 [checkpoints](docs/architecture/task-checkpoints.md),
 [tool ledger](docs/architecture/tool-execution-ledger.md),
 [connector runtime](docs/architecture/connector-runtime.md),
-[RAG](docs/architecture/rag.md), [MCP](docs/architecture/mcp.md).
+[RAG](docs/architecture/rag.md), [MCP](docs/architecture/mcp.md),
+[channels](docs/architecture/channels.md),
+[observability](docs/architecture/observability.md).
+
+Observability: OpenTelemetry GenAI spans (`invoke_agent` / `chat` /
+`execute_tool` / `verify`) exported over OTLP/HTTP to Langfuse when
+`LANGFUSE_HOST` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` are set
+(optional `observability` extra; missing keys disable tracing with a
+warning). Aggregate metrics and audit reads:
+`GET /api/v1/observability/summary`,
+`GET /api/v1/tasks/{id}/checkpoints`,
+`GET /api/v1/tasks/{id}/tool-executions` (tenant-scoped). The tool
+ledger and checkpoints remain the audit source of truth.
 
 ## Quick start
 

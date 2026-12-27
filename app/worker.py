@@ -18,6 +18,7 @@ from app.runtime.repository import PostgresTaskRepository
 from app.runtime.runner import RetryPolicy, TaskHandlerRegistry, WorkerLoop
 from app.runtime.tool_ledger import ToolExecutionLedger
 from app.runtime.workspace import WorkspaceManager
+from app.observability import init_observability, shutdown_observability
 from app.runtime.worker import WorkerService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -77,6 +78,7 @@ def build_worker_loop(settings: Settings) -> tuple[WorkerLoop, object]:
 
 def main() -> None:
     settings = get_settings()
+    init_observability(settings)
     loop, connector_runtime = build_worker_loop(settings)
     stop_event = threading.Event()
 
@@ -93,6 +95,7 @@ def main() -> None:
         close = getattr(connector_runtime, "close", None)
         if callable(close):
             close()
+        shutdown_observability()
         logger.info("worker stopped")
 
 

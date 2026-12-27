@@ -1,25 +1,37 @@
-# Multi-Agent Execution and Recovery
+# Agent Execution and Recovery
 
-## Roles
+## Orchestration: single loop + independent verification
 
-AgentHub executes Skills with three LLM roles, each constrained by a
-Pydantic structured-output schema:
+AgentHub executes Skills with one decision loop plus an independent
+verification step, each model output constrained by a Pydantic
+structured-output schema:
 
-1. **Planner** turns the goal, task input, memory context and retrieved
-   knowledge citations into a step plan. Steps may only reference tools in
-   the Skill allow-list; a plan naming any other tool is rejected before
-   execution.
-2. **Executor** advances the plan one step at a time. Tool calls go
-   exclusively through the Connector ToolRouter, which enforces the Skill
-   tool allow-list, permission class, argument schema, and the Tool
-   Execution Ledger (write-ahead record, idempotency, UNKNOWN protection).
-3. **Reviewer** verifies the final answer against the plan and recorded
-   observations. Rejection triggers a bounded revision round with the
-   reviewer's issues fed back to the Executor.
+1. **Agent loop** — each turn the model picks one action:
+   `update_todos` (replace the mutable todo list that serves as the
+   plan; `plan_version` increments and is checkpointed),
+   `tool_call` (through the Connector ToolRouter, which enforces the
+   Skill tool allow-list, permission class, argument schema, and the
+   Tool Execution Ledger), or `final` (candidate answer with evidence
+   citations). Tool errors return as observations, so when a result
+   invalidates the plan the model revises its todos and reroutes
+   instead of executing a dead plan; off-plan exploration calls are
+   allowed. A tool outside the allow-list is never executed: the
+   denial returns as an error observation for rerouting, and three
+   denials fail the task (`SKILL_TOOL_NOT_ALLOWED`).
+2. **Verification** — a separate role with its own context checks the
+   candidate answer against the todo end-state and recorded
+   observations. Rejection feeds issues back into the same loop for a
+   bounded number of rounds (`max_review_rounds`).
 
-Malformed structured output, disallowed tools and transient provider
-failures raise a retryable error with a stable code; raw model or exception
-text is never persisted in the task record.
+Stopping is deterministic, never left to the model: `max_steps` caps
+total loop turns across the whole task (including turns after a
+verification rejection), Skill timeout/token budgets terminate on
+excess, and three consecutive turns that change neither todos nor
+observations abort with `AGENT_NO_PROGRESS`.
+
+Malformed structured output and transient provider failures raise a
+retryable error with a stable code; raw model or exception text is
+never persisted in the task record.
 
 ## Providers
 
@@ -32,12 +44,16 @@ is configured and the fake otherwise.
 
 ## Checkpointing and resume
 
-After planning, after every tool observation, and after every review, the
-runtime persists an `agent_state` checkpoint containing the plan,
-observations, tool-call ledger references and knowledge citations. Tool
-call IDs are deterministic (`<task_id>:<step_id>`), so a resumed attempt
-re-derives the same IDs and the ledger returns cached results instead of
-re-dispatching side effects.
+After every todo update, tool observation/denial, and review, the
+runtime persists an `agent_state` checkpoint containing the todos,
+`plan_version`, turn counter, observations, denied tool calls,
+tool-call ledger references and knowledge citations (plus a legacy
+`plan` view derived from the todos). Tool call IDs are deterministic
+per turn (`<task_id>:turn-<n>`), and an identical (tool, arguments)
+call with a successful observation is never re-dispatched, so a
+resumed attempt continues from the checkpoint instead of repeating
+side effects. Legacy checkpoints that store a fixed `plan` are
+converted to todos on resume (observed steps start `done`).
 
 ## Recovery semantics
 
@@ -102,14 +118,14 @@ section starves tool results, and saturates at 1.0 from the medium tier
 ## Orchestration engines: native vs LangGraph
 
 Orchestration is a replaceable layer; governance is not. Two engines
-implement the same Planner -> Executor -> Reviewer flow behind the same
+implement the same single-loop + verification flow behind the same
 `run(task, context)` interface and result structure (including
 `context_usage` and an `engine` field naming the engine that ran):
 
 - **native** (default): the hand-written loop in `app/agent/runtime.py`.
 - **langgraph** (optional `agent-langgraph` extra): a LangGraph
-  `StateGraph` in `app/agent/langgraph_engine.py` with planner /
-  executor / reviewer nodes and a bounded revision conditional edge.
+  `StateGraph` in `app/agent/langgraph_engine.py` with an agent node
+  (one loop turn) and a verify node, joined by conditional edges.
   Select with `AGENT_ENGINE=langgraph`; selecting it without the extra
   installed fails fast with an install hint. The core install does not
   depend on LangGraph, and its tests skip when the extra is absent.
@@ -162,12 +178,13 @@ budget (timeout, max steps, max context tokens, max review rounds).
   conflict error.
 - **Enforcement**: the runtime intersects the declaration with the
   deployment grant — effective tools and permissions can only narrow.
-  Input is validated before planning (structured `SKILL_INPUT_INVALID`),
-  output after review (`SKILL_OUTPUT_INVALID`), budget excess
-  terminates (`SKILL_BUDGET_EXCEEDED`), and a planned or executed tool
-  outside the allow-list is denied, logged, recorded in
-  `denied_tool_calls`, and fails the task (`SKILL_TOOL_NOT_ALLOWED`)
-  instead of retrying into the same denial. The Skill name/version is
+  Input is validated before the loop starts (structured
+  `SKILL_INPUT_INVALID`), output after verification
+  (`SKILL_OUTPUT_INVALID`), budget excess terminates
+  (`SKILL_BUDGET_EXCEEDED`), and a tool call outside the allow-list
+  is denied without executing, logged, recorded in
+  `denied_tool_calls`, and returned as an error observation for
+  rerouting; three denials fail the task (`SKILL_TOOL_NOT_ALLOWED`). The Skill name/version is
   checkpointed with agent state and returned in the result.
 - **Packages**: `skills/<name>/skill.yaml` (or `skill.json`) plus a
   prompt file (`prompt.md`) declare a Skill on disk. Loading validates

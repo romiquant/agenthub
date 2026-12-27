@@ -124,7 +124,7 @@ def test_code_analysis_end_to_end_offline():
     assert len(github.calls) == 2
     checkpoints = repository.checkpoints[UUID(task["id"])]
     stages = [item["payload"]["stage"] for item in checkpoints]
-    assert stages[0] == "planned"
+    assert stages[0] == "todos_updated"
     assert "tool_observed" in stages
     assert stages[-1] == "reviewed"
 
@@ -248,7 +248,7 @@ def _registry_with(github):
 
 
 class RevisingLLM:
-    """Planner/executor delegate to fake; reviewer rejects once."""
+    """Agent loop delegates to fake; verifier rejects once."""
 
     name = "revising"
 
@@ -303,20 +303,16 @@ def test_invalid_structured_output_is_retryable():
 
 
 class EvilPlanLLM:
+    """Always tries a tool outside the Skill allow-list."""
+
     name = "evil"
 
     def complete_json(self, *, system, user):
         return {
-            "goal": "x",
-            "steps": [
-                {
-                    "id": "s1",
-                    "title": "delete everything",
-                    "tool_name": "github.delete_repository",
-                    "arguments": {},
-                }
-            ],
-            "success_criteria": [],
+            "action": "tool_call",
+            "todo_id": "s1",
+            "tool_name": "github.delete_repository",
+            "arguments": {},
         }
 
 
@@ -331,8 +327,9 @@ def test_plan_with_disallowed_tool_is_rejected():
         worker, handlers, "worker-a", heartbeat_interval=0.05, tool_ledger=ledger
     )
     outcome = loop.run_once()
-    # Skill allow-list denial is a declaration violation, not a transient
-    # failure: the task fails instead of retrying into the same denial.
+    # Denied tools are never executed and come back as error
+    # observations; after three denials the task fails (fail-closed)
+    # instead of retrying into the same denial.
     assert outcome["status"] == "failed"
     assert github.calls == []
 

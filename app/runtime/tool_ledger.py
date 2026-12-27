@@ -520,6 +520,43 @@ class ToolExecutionLedger:
                     raise LeaseLost
         return self._serialize(updated)
 
+    # -- observability / audit (tenant-scoped, read-only) ----------------
+    def list_executions(
+        self, tenant_id: str, task_id, limit: int = 200
+    ) -> list[dict[str, Any]] | None:
+        with self._connection() as connection:
+            task = connection.execute(
+                "SELECT id FROM agent_tasks WHERE id=%s AND tenant_id=%s",
+                (task_id, tenant_id),
+            ).fetchone()
+            if task is None:
+                return None
+            rows = connection.execute(
+                """
+                SELECT * FROM agent_tool_executions
+                WHERE task_id=%s AND tenant_id=%s
+                ORDER BY started_at, tool_call_id LIMIT %s
+                """,
+                (task_id, tenant_id, limit),
+            ).fetchall()
+        return [self._serialize(row) for row in rows]
+
+    def execution_summary(self, tenant_id: str) -> dict[str, Any]:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE status='SUCCEEDED') AS succeeded,
+                    COUNT(*) FILTER (WHERE status='FAILED') AS failed,
+                    COUNT(*) FILTER (WHERE status='UNKNOWN') AS unknown,
+                    COUNT(*) FILTER (WHERE status='STARTED') AS started
+                FROM agent_tool_executions WHERE tenant_id=%s
+                """,
+                (tenant_id,),
+            ).fetchone()
+        return dict(row)
+
+
 class InMemoryToolExecutionLedger:
     """In-memory ledger with the same semantics as the PostgreSQL ledger.
 
@@ -719,3 +756,34 @@ class InMemoryToolExecutionLedger:
             record["finished_at"] = now
             return dict(record)
 
+
+    # -- observability / audit (tenant-scoped, read-only) ----------------
+    def list_executions(self, tenant_id, task_id, limit: int = 200):
+        with self._lock:
+            exists = any(
+                key[0] == tenant_id and key[2] == task_id
+                for key in self._repository._rows
+            )
+            if not exists:
+                return None
+            rows = [
+                dict(record)
+                for (tid, _call), record in self._records.items()
+                if tid == task_id and record["tenant_id"] == tenant_id
+            ]
+            rows.sort(key=lambda r: (r["started_at"], r["tool_call_id"]))
+            return rows[:limit]
+
+    def execution_summary(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            rows = [
+                record for record in self._records.values()
+                if record["tenant_id"] == tenant_id
+            ]
+            return {
+                "total": len(rows),
+                "succeeded": sum(r["status"] == "SUCCEEDED" for r in rows),
+                "failed": sum(r["status"] == "FAILED" for r in rows),
+                "unknown": sum(r["status"] == "UNKNOWN" for r in rows),
+                "started": sum(r["status"] == "STARTED" for r in rows),
+            }

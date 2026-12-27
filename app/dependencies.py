@@ -5,7 +5,13 @@ from app.memory.factory import create_memory_provider
 from app.memory.lock import PostgresFactLock
 from app.memory.service import MemoryService
 from app.runtime.repository import PostgresTaskRepository
+from app.observability_service import ObservabilityService
 from app.runtime.service import TaskService
+from app.runtime.tool_ledger import ToolExecutionLedger
+from app.channels.repository import PostgresChannelRepository
+from app.channels.service import ConversationService
+from app.identity import IdentityService, PostgresUserRepository
+from datetime import timedelta
 
 
 @lru_cache
@@ -38,3 +44,31 @@ def get_knowledge_service():
 
     return create_knowledge_service(get_settings())
 
+
+
+@lru_cache
+def get_conversation_service() -> ConversationService:
+    return ConversationService(
+        PostgresChannelRepository(get_settings()), get_task_service()
+    )
+
+
+@lru_cache
+def get_identity_service() -> IdentityService:
+    settings = get_settings()
+    return IdentityService(
+        PostgresUserRepository(settings),
+        PostgresChannelRepository(settings),
+        auto_provision=settings.auth_auto_provision_users,
+        binding_code_ttl=timedelta(minutes=settings.binding_code_ttl_minutes),
+    )
+
+
+@lru_cache
+def get_observability_service() -> ObservabilityService:
+    settings = get_settings()
+    return ObservabilityService(
+        PostgresTaskRepository(settings),
+        ToolExecutionLedger(settings),
+        PostgresChannelRepository(settings),
+    )
