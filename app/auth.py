@@ -13,6 +13,7 @@ bearer = HTTPBearer(auto_error=False)
 class Principal:
     tenant_id: str
     user_id: str
+    role: str | None = None
 
 
 def get_principal(
@@ -47,6 +48,11 @@ def get_principal(
             raise ValueError("Identity claims must not be empty")
         if len(tenant_id) > 256 or len(user_id) > 256:
             raise ValueError("Identity claims are too long")
-        return Principal(tenant_id=tenant_id, user_id=user_id)
+        role = claims.get("role")
+        return Principal(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role if isinstance(role, str) else None,
+        )
     except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid access token") from None

@@ -4,7 +4,15 @@ import logging
 
 from app.agent.context import ContextBudget
 from app.agent.llm import FakeLLMProvider, LLMProvider, OpenAICompatibleProvider
+from pathlib import Path
+
 from app.agent.runtime import AgentRuntime
+from app.agent.skill_registry import (
+    SkillRegistry,
+    load_skill_packages,
+    validate_against_connectors,
+)
+from app.agent.skills import builtin_skill_registry
 from app.config import Settings
 from app.connectors.base import ToolPermission
 from app.connectors.factory import ConnectorRuntime
@@ -69,7 +77,8 @@ def create_agent_runtime(
     else:  # Settings Literal normally rejects this earlier.
         raise ValueError(f"unknown agent_engine: {settings.agent_engine}")
     logger.info("using %s agent orchestration engine", engine)
-    return runtime_cls(
+    skill_registry = build_skill_registry(settings, connector_runtime)
+    runtime = runtime_cls(
         llm=llm or create_llm_provider(settings),
         router=ToolRouter(connector_runtime.registry),
         allowed_tools=allowed_tools,
@@ -88,3 +97,39 @@ def create_agent_runtime(
             candidate_limit=settings.agent_context_candidate_limit,
         ),
     )
+    runtime.skill_registry = skill_registry
+    return runtime
+
+
+def build_skill_registry(
+    settings: Settings, connector_runtime: ConnectorRuntime
+) -> SkillRegistry:
+    """Built-in Skills plus validated on-disk packages.
+
+    The permission ceiling follows the deployment grant: READ by
+    default, WRITE only when code execution is explicitly enabled.
+    Built-ins declaring tools whose connector is not configured are
+    kept (the runtime intersection simply yields no tools); packages
+    are strict and fail startup on unknown tools or excess permission.
+    """
+    ceiling = (
+        ToolPermission.WRITE
+        if settings.agent_allow_code_execution
+        else ToolPermission.READ
+    )
+    registry = builtin_skill_registry()
+    for skill in registry.list_skills():
+        declared = [t for t in skill.definition.allowed_tools if t != "*"]
+        if all(connector_runtime.registry.get_tool(t) for t in declared):
+            validate_against_connectors(
+                skill.definition, connector_runtime.registry, max_permission=ceiling
+            )
+    if settings.skill_packages_dir:
+        loaded = load_skill_packages(
+            Path(settings.skill_packages_dir),
+            registry,
+            connectors=connector_runtime.registry,
+            max_permission=ceiling,
+        )
+        logger.info("loaded %d skill packages", len(loaded))
+    return registry

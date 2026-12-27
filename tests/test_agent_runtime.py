@@ -331,8 +331,9 @@ def test_plan_with_disallowed_tool_is_rejected():
         worker, handlers, "worker-a", heartbeat_interval=0.05, tool_ledger=ledger
     )
     outcome = loop.run_once()
-    assert outcome["status"] == "retry_scheduled"
-    assert outcome["task"]["error"]["code"] == "PLAN_TOOL_NOT_ALLOWED"
+    # Skill allow-list denial is a declaration violation, not a transient
+    # failure: the task fails instead of retrying into the same denial.
+    assert outcome["status"] == "failed"
     assert github.calls == []
 
 

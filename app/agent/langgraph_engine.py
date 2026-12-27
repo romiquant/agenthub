@@ -23,6 +23,7 @@ Requires the optional ``agent-langgraph`` extra::
 from typing import Any, TypedDict
 
 from app.agent.runtime import AgentRuntime, FinalAnswer, Plan, Review
+from app.agent.skill_registry import RegisteredSkill
 from app.runtime.runner import RetryableTaskError, WorkerExecutionContext
 
 try:
@@ -57,6 +58,16 @@ class _GraphState(TypedDict, total=False):
     review: dict[str, Any] | None
     review_round: int
     executor_steps: int
+    skill: dict[str, Any] | None
+    skill_system_prompt: str | None
+    allowed_tools: list[str]
+    allowed_permissions: list[str]
+    max_steps: int
+    max_review_rounds: int
+    deadline: float | None
+    max_tokens: int | None
+    denied_tool_calls: list[dict[str, Any]]
+    _skill_obj: Any
 
 
 class LangGraphAgentRuntime(AgentRuntime):
@@ -113,7 +124,7 @@ class LangGraphAgentRuntime(AgentRuntime):
             context=context, state=working, plan=plan
         )
         steps = int(state.get("executor_steps") or 0) + 1
-        if final_answer is None and steps >= self._max_steps:
+        if final_answer is None and steps >= int(state["max_steps"]):
             raise RetryableTaskError("AGENT_MAX_STEPS_EXCEEDED")
         return {
             "observations": working["observations"],
@@ -135,7 +146,7 @@ class LangGraphAgentRuntime(AgentRuntime):
             working, plan, final_answer, context, review_round
         )
         update: dict[str, Any] = {"review": review.model_dump()}
-        if not review.approved and review_round < self._max_review_rounds:
+        if not review.approved and review_round < int(state["max_review_rounds"]):
             # Bounded revision: feed issues back, reset the step budget
             # for the new round (mirrors the native engine).
             update.update(
@@ -164,8 +175,14 @@ class LangGraphAgentRuntime(AgentRuntime):
         return "end"
 
     # -- main entry ---------------------------------------------------------
-    def run(self, task: dict[str, Any], context: WorkerExecutionContext) -> dict[str, Any]:
-        state = self._initial_state(task, context)
+    def run(
+        self,
+        task: dict[str, Any],
+        context: WorkerExecutionContext,
+        skill: RegisteredSkill | None = None,
+    ) -> dict[str, Any]:
+        state = self._initial_state(task, context, skill=skill)
+        self._check_budget(state)
         initial: _GraphState = {
             **state,
             "plan": None,
@@ -174,7 +191,7 @@ class LangGraphAgentRuntime(AgentRuntime):
             "review_round": 0,
             "executor_steps": 0,
         }
-        recursion_limit = (self._max_steps + 2) * (self._max_review_rounds + 1) + 10
+        recursion_limit = (state["max_steps"] + 2) * (state["max_review_rounds"] + 1) + 10
         final_state = self._graph.invoke(
             initial,
             config={

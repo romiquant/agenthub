@@ -223,7 +223,7 @@ def evaluate_agent(
     for item in dataset["agent_tasks"]:
         tasks.submit(
             PRINCIPAL,
-            "code_analysis",
+            item.get("skill", "code_analysis"),
             {
                 "goal": item["goal"],
                 "repository": item["repository"],
@@ -250,6 +250,7 @@ def evaluate_agent(
         tool_recall_total += overlap / len(set(expected)) if expected else 0.0
         details.append(
             {
+                "skill": item.get("skill", "code_analysis"),
                 "repository": item["repository"],
                 "status": outcome["status"],
                 "expected_tools": expected,
@@ -258,7 +259,23 @@ def evaluate_agent(
             }
         )
     count = len(dataset["agent_tasks"])
+    by_skill: dict[str, dict[str, Any]] = {}
+    for item, detail in zip(dataset["agent_tasks"], details):
+        bucket = by_skill.setdefault(
+            detail["skill"], {"tasks": 0, "successes": 0, "exact_sequences": 0}
+        )
+        bucket["tasks"] += 1
+        if detail["status"] == "succeeded" and detail["review_approved"]:
+            bucket["successes"] += 1
+        if detail["actual_tools"] == detail["expected_tools"]:
+            bucket["exact_sequences"] += 1
+    for bucket in by_skill.values():
+        bucket["task_success_rate"] = round(bucket["successes"] / bucket["tasks"], 4)
+        bucket["tool_sequence_exact_match_rate"] = round(
+            bucket["exact_sequences"] / bucket["tasks"], 4
+        )
     return {
+        "by_skill": by_skill,
         "tasks": count,
         "task_success_rate": round(successes / count, 4),
         "tool_sequence_exact_match_rate": round(exact_tool_sequences / count, 4),
@@ -460,6 +477,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Latency p50 / p95 ms: {report['agent']['latency']['p50_ms']} / "
         f"{report['agent']['latency']['p95_ms']}",
         "",
+        "Per-Skill (declared eval sets):",
+        "",
+        "| Skill | Tasks | Success | Tool sequence |",
+        "|---|---|---|---|",
+        *[
+            f"| {name} | {m['tasks']} | {m['task_success_rate']} | "
+            f"{m['tool_sequence_exact_match_rate']} |"
+            for name, m in report["agent"].get("by_skill", {}).items()
+        ],
+        "",
         "## Orchestration engines (native vs LangGraph)",
         "",
         "| Engine | Success | Tool sequence | Avg context tokens | "
@@ -541,6 +568,9 @@ def check_thresholds(report: dict[str, Any]) -> list[str]:
         )
     if report["agent"]["tool_sequence_exact_match_rate"] < 0.9:
         failures.append("tool sequence exact-match rate below 0.9")
+    for name, metrics in report["agent"].get("by_skill", {}).items():
+        if metrics["task_success_rate"] < 0.9:
+            failures.append(f"skill {name} success rate below 0.9")
     for engine in ("native", "langgraph"):
         metrics = report.get("engines", {}).get(engine, {})
         if metrics.get("available"):

@@ -1,0 +1,33 @@
+name: repo-brief
+version: 1.0.0
+description: Produce a short evidence-cited brief of a GitHub repository.
+input_schema:
+  type: object
+  required: [repository]
+  properties:
+    goal: {type: string}
+    repository: {type: string, minLength: 3}
+    paths:
+      type: array
+      items: {type: string}
+    skill_version: {type: string}
+output_schema:
+  type: object
+  required: [summary, skill, skill_version]
+  properties:
+    summary: {type: string, minLength: 1}
+    findings:
+      type: array
+      items: {type: string}
+    skill: {type: string}
+    skill_version: {type: string}
+allowed_tools:
+  - github.get_repository
+  - github.get_file
+required_permission: read
+eval_dataset: evals/dataset.json#agent_tasks
+budget:
+  timeout_seconds: 180
+  max_steps: 8
+  max_tokens: 8192
+  max_review_rounds: 1

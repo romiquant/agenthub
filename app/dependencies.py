@@ -24,6 +24,15 @@ def get_task_service() -> TaskService:
 
 
 @lru_cache
+def get_skill_registry():
+    from app.agent.factory import build_skill_registry
+    from app.connectors.factory import create_connector_runtime
+
+    settings = get_settings()
+    return build_skill_registry(settings, create_connector_runtime(settings))
+
+
+@lru_cache
 def get_knowledge_service():
     from app.rag.factory import create_knowledge_service
 

@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     sandbox_output_bytes: int = 65536
     # Deployment decision: grant Skills the WRITE code-execution tool.
     agent_allow_code_execution: bool = False
+    # Directory of declarative Skill packages (skill.yaml + prompt.md per
+    # sub-directory); empty disables package loading. Packages are
+    # validated against the Connector Registry at startup, fail-closed.
+    skill_packages_dir: str = ""
     retry_base_delay_seconds: float = 5.0
     retry_max_delay_seconds: float = 300.0
 

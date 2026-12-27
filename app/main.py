@@ -8,7 +8,13 @@ from fastapi.responses import JSONResponse
 
 from app.auth import Principal, get_principal
 from app.config import get_settings
-from app.dependencies import get_knowledge_service, get_memory_service, get_task_service
+from app.agent.skill_registry import SkillError
+from app.dependencies import (
+    get_knowledge_service,
+    get_memory_service,
+    get_skill_registry,
+    get_task_service,
+)
 from app.memory.lock import FactLockUnavailable
 from app.memory.service import MemoryConflict, MemoryNotFound, MemoryService
 from app.memory.policy import MemoryConfirmationRequired, MemoryWriteRejected
@@ -43,6 +49,7 @@ async def lifespan(app: FastAPI):
             get_memory_service.cache_clear()
             get_task_service.cache_clear()
             get_knowledge_service.cache_clear()
+            get_skill_registry.cache_clear()
             logger.info("stopping AgentHub Memory Service")
 
 
@@ -369,6 +376,34 @@ def answer_knowledge(
     except Exception:
         logger.exception("knowledge answer failed")
         raise HTTPException(status_code=503, detail="Knowledge service unavailable") from None
+
+
+@app.get(f"{settings.api_prefix}/skills", tags=["skills"])
+def list_skills(
+    principal: Principal = Depends(get_principal),
+    registry=Depends(get_skill_registry),
+):
+    """Declared Skills (all versions). System prompts are never listed."""
+    return {
+        "skills": [
+            skill.definition.public_dict() for skill in registry.list_skills()
+        ]
+    }
+
+
+@app.get(f"{settings.api_prefix}/skills/{{name}}", tags=["skills"])
+def get_skill(
+    name: str,
+    version: str | None = Query(default=None),
+    principal: Principal = Depends(get_principal),
+    registry=Depends(get_skill_registry),
+):
+    """One Skill declaration; the system prompt is admin-only."""
+    try:
+        skill = registry.resolve(name, version)
+    except SkillError:
+        raise HTTPException(status_code=404, detail="Skill not found") from None
+    return skill.definition.public_dict(include_prompt=principal.role == "admin")
 
 
 @app.exception_handler(Exception)

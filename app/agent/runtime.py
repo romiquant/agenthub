@@ -9,6 +9,7 @@ checkpoint so a recovered attempt resumes instead of restarting.
 
 import json
 import logging
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -27,6 +28,7 @@ from app.connectors.base import (
     ToolPermission,
     ToolReconciliationRequired,
 )
+from app.agent.skill_registry import PERMISSION_RANK, RegisteredSkill, SkillError
 from app.connectors.router import ToolRouter
 from app.runtime.runner import RetryableTaskError, WorkerExecutionContext
 
@@ -149,7 +151,15 @@ class AgentRuntime:
         self._estimator = token_estimator or HeuristicTokenEstimator()
 
     # -- role calls -----------------------------------------------------
-    def _call_role(self, system: str, state: dict[str, Any], model: type[BaseModel]):
+    def _call_role(
+        self,
+        system: str,
+        state: dict[str, Any],
+        model: type[BaseModel],
+    ):
+        skill_prompt = state.get("skill_system_prompt")
+        if skill_prompt:
+            system = f"SKILL INSTRUCTIONS:\n{skill_prompt}\n\n{system}"
         try:
             raw = self._llm.complete_json(system=system, user=_state_block(state))
         except LLMError as exc:
@@ -163,10 +173,21 @@ class AgentRuntime:
 
     # -- shared orchestration steps (native + LangGraph engines) -------
     def _initial_state(
-        self, task: dict[str, Any], context: WorkerExecutionContext
+        self,
+        task: dict[str, Any],
+        context: WorkerExecutionContext,
+        skill: RegisteredSkill | None = None,
     ) -> dict[str, Any]:
-        """Load goal, resume state and budgeted context for one attempt."""
+        """Load goal, resume state and budgeted context for one attempt.
+
+        With a Skill declaration, input is validated against the declared
+        schema and the effective tool allow-list / permission set is the
+        intersection of the deployment grant and the declaration: a Skill
+        can only narrow, never widen, what the deployment allowed.
+        """
         task_input = task.get("input") or {}
+        if skill is not None:
+            task_input = skill.validate_input(task_input)
         goal = str(
             task_input.get("goal")
             or task_input.get("prompt")
@@ -193,7 +214,67 @@ class AgentRuntime:
                 + knowledge_usage["used_tokens"],
             },
             "review_issues": list(resume.get("review_issues") or []),
+            **self._skill_state(skill),
         }
+
+    def _skill_state(self, skill: RegisteredSkill | None) -> dict[str, Any]:
+        if skill is None:
+            return {
+                "skill": None,
+                "skill_system_prompt": None,
+                "allowed_tools": sorted(self._allowed_tools),
+                "allowed_permissions": sorted(
+                    p.value for p in self._allowed_permissions
+                ),
+                "max_steps": self._max_steps,
+                "max_review_rounds": self._max_review_rounds,
+                "deadline": None,
+                "max_tokens": None,
+                "denied_tool_calls": [],
+                "_skill_obj": None,
+            }
+        definition = skill.definition
+        if "*" in definition.allowed_tools:
+            declared = set(self._allowed_tools)
+        else:
+            declared = set(definition.allowed_tools)
+        effective_tools = declared & set(self._allowed_tools)
+        effective_permissions = {
+            permission
+            for permission in self._allowed_permissions
+            if PERMISSION_RANK[permission]
+            <= PERMISSION_RANK[definition.required_permission]
+        }
+        return {
+            "skill": {"name": skill.name, "version": skill.version},
+            "skill_system_prompt": definition.system_prompt,
+            "allowed_tools": sorted(effective_tools),
+            "allowed_permissions": sorted(p.value for p in effective_permissions),
+            "max_steps": min(self._max_steps, definition.budget.max_steps),
+            "max_review_rounds": min(
+                self._max_review_rounds, definition.budget.max_review_rounds
+            ),
+            "deadline": time.monotonic() + definition.budget.timeout_seconds,
+            "max_tokens": definition.budget.max_tokens,
+            "denied_tool_calls": [],
+            "_skill_obj": skill,
+        }
+
+    @staticmethod
+    def _check_budget(state: dict[str, Any]) -> None:
+        deadline = state.get("deadline")
+        if deadline is not None and time.monotonic() > deadline:
+            raise SkillError(
+                "SKILL_BUDGET_EXCEEDED", "skill timeout budget exceeded"
+            )
+        max_tokens = state.get("max_tokens")
+        if max_tokens is not None:
+            used = state["context_usage"]["total_used_tokens"]
+            if used > max_tokens:
+                raise SkillError(
+                    "SKILL_BUDGET_EXCEEDED",
+                    f"skill token budget exceeded: {used} > {max_tokens}",
+                )
 
     def _make_plan(
         self,
@@ -209,13 +290,13 @@ class AgentRuntime:
             {
                 "goal": state["goal"],
                 "task_input": state["task_input"],
-                "allowed_tools": sorted(self._allowed_tools),
+                "allowed_tools": state["allowed_tools"],
                 "memory_context": state["memory_context"],
                 "knowledge_citations": state["knowledge"]["citations"],
             },
             Plan,
         )
-        self._validate_plan(plan)
+        self._validate_plan(plan, state)
         self._checkpoint(
             context,
             "planned",
@@ -225,6 +306,7 @@ class AgentRuntime:
             state["knowledge"],
             memory_context=state["memory_context"],
             context_usage=state["context_usage"],
+            skill=state.get("skill"),
         )
         return plan
 
@@ -271,7 +353,11 @@ class AgentRuntime:
         review: Review,
         context: WorkerExecutionContext,
     ) -> dict[str, Any]:
-        return {
+        skill = state.get("skill") or {}
+        result = {
+            "skill": skill.get("name"),
+            "skill_version": skill.get("version"),
+            "denied_tool_calls": state.get("denied_tool_calls", []),
             "goal": state["goal"],
             "summary": final_answer.summary,
             "findings": final_answer.findings,
@@ -291,33 +377,57 @@ class AgentRuntime:
             "attempt": context.attempt,
             "llm_provider": getattr(self._llm, "name", "unknown"),
         }
+        skill_obj = state.get("_skill_obj")
+        if skill_obj is not None:
+            skill_obj.validate_output(result)
+        return result
 
     # -- main entry (native engine) --------------------------------------
-    def run(self, task: dict[str, Any], context: WorkerExecutionContext) -> dict[str, Any]:
-        state = self._initial_state(task, context)
+    def run(
+        self,
+        task: dict[str, Any],
+        context: WorkerExecutionContext,
+        skill: RegisteredSkill | None = None,
+    ) -> dict[str, Any]:
+        state = self._initial_state(task, context, skill=skill)
+        self._check_budget(state)
         plan = self._make_plan(state, context)
 
         final_answer: FinalAnswer | None = None
         review: Review | None = None
-        for round_index in range(self._max_review_rounds + 1):
+        max_review_rounds = state["max_review_rounds"]
+        for round_index in range(max_review_rounds + 1):
             final_answer = self._execute(task=task, context=context, state=state, plan=plan)
             review = self._review_answer(
                 state, plan, final_answer, context, round_index
             )
-            if review.approved or round_index >= self._max_review_rounds:
+            if review.approved or round_index >= max_review_rounds:
                 break
             state["review_issues"] = review.issues
 
         assert final_answer is not None and review is not None
         return self._build_result(state, plan, final_answer, review, context)
 
-    def _validate_plan(self, plan: Plan) -> None:
+    def _validate_plan(self, plan: Plan, state: dict[str, Any]) -> None:
         seen: set[str] = set()
         for step in plan.steps:
             if step.id in seen:
                 raise RetryableTaskError("PLAN_DUPLICATE_STEP_ID")
             seen.add(step.id)
-            if step.tool_name is not None and step.tool_name not in self._allowed_tools:
+            if step.tool_name is not None and step.tool_name not in state["allowed_tools"]:
+                if state.get("skill"):
+                    state["denied_tool_calls"].append(
+                        {"tool_name": step.tool_name, "stage": "plan"}
+                    )
+                    logger.warning(
+                        "skill %s denied planned tool %s",
+                        state["skill"],
+                        step.tool_name,
+                    )
+                    raise SkillError(
+                        "SKILL_TOOL_NOT_ALLOWED",
+                        f"tool {step.tool_name} is outside the skill allow-list",
+                    )
                 raise RetryableTaskError("PLAN_TOOL_NOT_ALLOWED")
 
     def _executor_step(
@@ -347,6 +457,7 @@ class AgentRuntime:
             + context_usage["knowledge"]["used_tokens"]
             + observations_usage["used_tokens"]
         )
+        self._check_budget(state)
         decision = self._call_role(
             _EXECUTOR_SYSTEM,
             {
@@ -369,6 +480,19 @@ class AgentRuntime:
         if any(item["step_id"] == decision.step_id for item in observations):
             # Already observed in a previous attempt; do not re-dispatch.
             return None
+        if decision.tool_name not in state["allowed_tools"]:
+            state["denied_tool_calls"].append(
+                {"tool_name": decision.tool_name, "stage": "executor"}
+            )
+            logger.warning(
+                "skill %s denied executor tool %s",
+                state.get("skill"),
+                decision.tool_name,
+            )
+            raise SkillError(
+                "SKILL_TOOL_NOT_ALLOWED",
+                f"tool {decision.tool_name} is outside the skill allow-list",
+            )
         tool_call_id = f"{context.task_id}:{decision.step_id}"
         try:
             result = self._router.execute(
@@ -376,8 +500,10 @@ class AgentRuntime:
                 arguments=decision.arguments,
                 tool_call_id=tool_call_id,
                 idempotency_key=tool_call_id,
-                allowed_tools=self._allowed_tools,
-                allowed_permissions=self._allowed_permissions,
+                allowed_tools=set(state["allowed_tools"]),
+                allowed_permissions={
+                    ToolPermission(value) for value in state["allowed_permissions"]
+                },
                 worker_context=context,
             )
         except ToolReconciliationRequired as exc:
@@ -412,6 +538,7 @@ class AgentRuntime:
             knowledge,
             memory_context=state["memory_context"],
             context_usage=context_usage,
+            skill=state.get("skill"),
         )
         return None
 
@@ -423,7 +550,7 @@ class AgentRuntime:
         state: dict[str, Any],
         plan: Plan,
     ) -> FinalAnswer:
-        for _ in range(self._max_steps):
+        for _ in range(state["max_steps"]):
             final_answer = self._executor_step(
                 context=context, state=state, plan=plan
             )
@@ -598,6 +725,7 @@ class AgentRuntime:
         context_usage: dict[str, Any],
         review: Review | None = None,
         review_round: int | None = None,
+        skill: dict[str, Any] | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "stage": stage,
@@ -609,6 +737,7 @@ class AgentRuntime:
             # reuses exactly the same memory/knowledge selection.
             "memory_context": memory_context,
             "context_usage": context_usage,
+            "skill": skill,
         }
         if review is not None:
             payload["review"] = review.model_dump()
