@@ -62,6 +62,19 @@ gate.
   ledger, memory gate, RAG, context budget). The graph runs without a
   LangGraph checkpointer: task-system checkpoints stay the single
   recovery truth. Benchmarked head-to-head in the offline eval.
+- **Declarative Skill registry** — Skills are versioned declarations
+  (`app/agent/skill_registry.py`): semantic version, input/output JSON
+  Schemas, tool allow-list, required permission, system prompt, eval-set
+  reference and execution budget (timeout/steps/tokens). The runtime
+  enforces the declaration by intersecting it with the deployment grant
+  (a Skill can only narrow, never widen), validating input/output, and
+  terminating on budget excess; allow-list violations are denied and
+  recorded. Skills can also ship as packages (`skills/<name>/skill.yaml`
+  + `prompt.md`, loaded via `SKILL_PACKAGES_DIR`) validated at startup
+  against the Connector Registry — unknown tools or permissions above
+  the deployment ceiling reject the package. `GET /api/v1/skills` lists
+  declarations; system prompts are admin-only. Built-ins:
+  `code_analysis`, `agent_execution`; example package: `repo-brief`.
 - **Evaluation** — bundled labeled dataset (22 documents, 30 queries,
   4 out-of-scope queries, 10 agent tasks) and `python -m app.eval`
   producing JSON + Markdown reports; `--check` is a CI quality gate.
@@ -205,7 +218,7 @@ measure production model quality.
 
 ```bash
 pip install -e ".[dev,agent-langgraph]"  # extra optional; tests skip without it
-pytest -m "not integration and not postgres"   # 210 tests, no API key needed
+pytest -m "not integration and not postgres"   # 229 tests, no API key needed
 ruff check app tests
 python -m app.eval --check                     # offline evaluation gate
 ```

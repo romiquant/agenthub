@@ -144,3 +144,48 @@ governance steps are shared. Mean per-task latency was 5.78 ms native
 vs 8.10 ms LangGraph (~2.3 ms / ~40% framework overhead at this scale;
 negligible next to real LLM latency, material only for high-frequency
 offline loops). See [the benchmark report](../benchmarks/REPORT.md).
+
+
+## Declarative Skill registry
+
+A Skill is a versioned declaration, not a handler function
+(`app/agent/skill_registry.py`). Each declaration carries: name,
+semantic version, description, input/output JSON Schemas (generated
+from Pydantic models for built-ins), tool allow-list, required
+permission class, system prompt, eval-set reference, and an execution
+budget (timeout, max steps, max context tokens, max review rounds).
+
+- **Registry**: multiple versions coexist; resolution is by
+  `name` + optional pinned `version` (`input.skill_version`), defaulting
+  to the explicit default flag or the highest semantic version.
+  Re-registering the same name+version, or a second default, is a
+  conflict error.
+- **Enforcement**: the runtime intersects the declaration with the
+  deployment grant — effective tools and permissions can only narrow.
+  Input is validated before planning (structured `SKILL_INPUT_INVALID`),
+  output after review (`SKILL_OUTPUT_INVALID`), budget excess
+  terminates (`SKILL_BUDGET_EXCEEDED`), and a planned or executed tool
+  outside the allow-list is denied, logged, recorded in
+  `denied_tool_calls`, and fails the task (`SKILL_TOOL_NOT_ALLOWED`)
+  instead of retrying into the same denial. The Skill name/version is
+  checkpointed with agent state and returned in the result.
+- **Packages**: `skills/<name>/skill.yaml` (or `skill.json`) plus a
+  prompt file (`prompt.md`) declare a Skill on disk. Loading validates
+  integrity against the Connector Registry: declared tools must exist,
+  tool permission must not exceed the Skill's required permission, and
+  the required permission must not exceed the deployment ceiling (READ
+  by default, WRITE only with code execution enabled). Any failure
+  rejects the package at startup, fail-closed. Enable with
+  `SKILL_PACKAGES_DIR=skills`. Example: `skills/repo-brief`.
+- **API**: `GET /api/v1/skills` lists every version's declaration
+  without system prompts; `GET /api/v1/skills/{name}?version=` returns
+  one declaration, with the system prompt only for `role=admin` JWTs.
+- **Eval**: agent tasks declare their Skill in the dataset; the report
+  groups success and tool-sequence metrics per Skill, and the CI gate
+  checks each Skill's success rate.
+
+Limits: package input/output validation uses a minimal JSON-Schema
+subset (type/required/properties/items/enum), not full JSON Schema;
+the token budget measures allocated context tokens, not billed model
+tokens; declarations are deployment-managed, there is no per-tenant
+Skill publishing or signing yet.
