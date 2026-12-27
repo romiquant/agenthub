@@ -1,33 +1,16 @@
 services:
-  postgres:
-    image: pgvector/pgvector:pg16
-    environment:
-      POSTGRES_DB: agenthub
-      POSTGRES_USER: agenthub
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./migrations/001_enable_vector.sql:/docker-entrypoint-initdb.d/001_enable_vector.sql:ro
-      - ./migrations/002_agent_runtime.sql:/docker-entrypoint-initdb.d/002_agent_runtime.sql:ro
-      - ./migrations/003_worker_lease.sql:/docker-entrypoint-initdb.d/003_worker_lease.sql:ro
-      - ./migrations/004_task_checkpoints.sql:/docker-entrypoint-initdb.d/004_task_checkpoints.sql:ro
-      - ./migrations/005_tool_execution_ledger.sql:/docker-entrypoint-initdb.d/005_tool_execution_ledger.sql:ro
-      - ./migrations/006_task_recovery.sql:/docker-entrypoint-initdb.d/006_task_recovery.sql:ro
-      - ./migrations/007_knowledge_base.sql:/docker-entrypoint-initdb.d/007_knowledge_base.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
+  # PostgreSQL 已合二为一：复用 dep 栈的 dep-postgres（pgvector/pgvector:pg19，
+  # host 网络 5432，含 agenthub 库）。迁移由 ops/dep/postgres-init 与手动
+  # psql 应用，见 ops d2f6701；本栈不再起独立 postgres。
+  # api/worker 经 host.containers.internal 访问宿主 5432。
   api:
     build: .
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       JWT_SECRET: ${JWT_SECRET:-change-me-in-development-only}
       JWT_ALGORITHM: HS256
+      # 本地开发：首次见到的 JWT subject 自动建 member 用户（生产经 admin/IdP provisioning）。
+      AUTH_AUTO_PROVISION_USERS: ${AUTH_AUTO_PROVISION_USERS:-false}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_ALLOWED_REPOSITORIES: ${GITHUB_ALLOWED_REPOSITORIES:-}
@@ -36,11 +19,11 @@ services:
       MEM0_CUSTOM_INSTRUCTIONS: ${MEM0_CUSTOM_INSTRUCTIONS:-}
       MEM0_TELEMETRY: ${MEM0_TELEMETRY:-false}
       MEM0_HISTORY_DB_PATH: /data/mem0/history.db
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      POSTGRES_DB: agenthub
-      POSTGRES_USER: agenthub
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_HOST: ${POSTGRES_HOST:-host.containers.internal}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-agenthub}
+      POSTGRES_USER: ${POSTGRES_USER:-agenthub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenthub-dev-local}
       MEM0_COLLECTION: agenthub_memories
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       EMBEDDING_DIMS: ${EMBEDDING_DIMS:-1536}
@@ -48,9 +31,6 @@ services:
       - "8000:8000"
     volumes:
       - mem0_history:/data/mem0
-    depends_on:
-      postgres:
-        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -79,11 +59,11 @@ services:
       MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-gpt-5-mini}
       MEM0_TELEMETRY: ${MEM0_TELEMETRY:-false}
       MEM0_HISTORY_DB_PATH: /data/mem0/history.db
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      POSTGRES_DB: agenthub
-      POSTGRES_USER: agenthub
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenthub}
+      POSTGRES_HOST: ${POSTGRES_HOST:-host.containers.internal}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-agenthub}
+      POSTGRES_USER: ${POSTGRES_USER:-agenthub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenthub-dev-local}
       MEM0_COLLECTION: agenthub_memories
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       EMBEDDING_DIMS: ${EMBEDDING_DIMS:-1536}
@@ -108,11 +88,7 @@ services:
     # which would defeat the sandbox boundary entirely.
     security_opt:
       - seccomp=unconfined
-    depends_on:
-      postgres:
-        condition: service_healthy
     restart: unless-stopped
 
 volumes:
-  postgres_data:
   mem0_history:
