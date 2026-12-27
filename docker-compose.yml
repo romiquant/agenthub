@@ -32,6 +32,8 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       JWT_SECRET: ${JWT_SECRET:-change-me-in-development-only}
       JWT_ALGORITHM: HS256
+      # 本地开发：首次见到的 JWT subject 自动建 member 用户（生产经 admin/IdP provisioning）。
+      AUTH_AUTO_PROVISION_USERS: ${AUTH_AUTO_PROVISION_USERS:-false}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_ALLOWED_REPOSITORIES: ${GITHUB_ALLOWED_REPOSITORIES:-}
