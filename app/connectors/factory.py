@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from app.config import Settings
 from app.connectors.code_execution import CodeExecutionConnector
 from app.connectors.github import GitHubConnector
-from app.runtime.sandbox import BubblewrapSandboxExecutor, SandboxLimits
+from app.runtime.sandbox import GVisorSandboxExecutor, SandboxLimits
 from app.connectors.registry import ConnectorRegistry
 
 
@@ -37,8 +37,10 @@ def create_connector_runtime(settings: Settings) -> ConnectorRuntime:
         github.register(registry)
         connectors.append(github)
 
-    sandbox = BubblewrapSandboxExecutor(
+    sandbox = GVisorSandboxExecutor(
         enabled=settings.sandbox_enabled,
+        runsc_path=settings.sandbox_runsc_path,
+        ignore_cgroups=settings.sandbox_ignore_cgroups,
         limits=SandboxLimits(
             timeout_seconds=settings.sandbox_timeout_seconds,
             cpu_seconds=settings.sandbox_cpu_seconds,

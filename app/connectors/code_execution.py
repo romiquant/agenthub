@@ -2,7 +2,7 @@
 
 Registered as ``code.execute_python`` with WRITE permission: it never joins
 a read-only Skill allow-list unless a deployment explicitly grants it.
-Execution happens inside bubblewrap namespaces bound to the current task
+Execution happens inside a gVisor sandbox bound to the current task
 workspace; artifacts written to /workspace remain available to later steps
 of the same attempt and are removed with the workspace afterwards.
 """

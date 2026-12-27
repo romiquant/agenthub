@@ -62,8 +62,9 @@ class Settings(BaseSettings):
     # Root for per-task-attempt workspaces; empty = system temp dir.
     worker_workspace_dir: str = ""
 
-    # Sandbox for untrusted code execution (bubblewrap namespaces).
-    # Enabled by default and fail-closed when bubblewrap is missing;
+    # Sandbox for untrusted code execution (gVisor / runsc). Multi-tenant
+    # code must not share the host kernel. Enabled by default and
+    # fail-closed when runsc is missing;
     # disabling is an explicit local-development escape hatch only.
     sandbox_enabled: bool = True
     sandbox_timeout_seconds: float = 10.0
@@ -72,6 +73,10 @@ class Settings(BaseSettings):
     sandbox_file_size_mb: int = 16
     sandbox_max_processes: int = 64
     sandbox_output_bytes: int = 65536
+    sandbox_runsc_path: str = "runsc"
+    # Nested deployments without cgroup delegation set this; rlimits in
+    # the OCI spec still apply.
+    sandbox_ignore_cgroups: bool = False
     # Deployment decision: grant Skills the WRITE code-execution tool.
     agent_allow_code_execution: bool = False
     # Directory of declarative Skill packages (skill.yaml + prompt.md per

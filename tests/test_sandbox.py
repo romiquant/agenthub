@@ -11,7 +11,7 @@ from app.connectors.factory import create_connector_runtime
 from app.runtime.repository import InMemoryTaskRepository
 from app.runtime.runner import TaskHandlerRegistry, WorkerLoop
 from app.runtime.sandbox import (
-    BubblewrapSandboxExecutor,
+    GVisorSandboxExecutor,
     SandboxLimits,
     SandboxUnavailable,
 )
@@ -19,17 +19,17 @@ from app.runtime.service import TaskService
 from app.runtime.worker import WorkerService
 from app.runtime.workspace import WorkspaceManager
 
-requires_bwrap = pytest.mark.skipif(
-    shutil.which("bwrap") is None, reason="bubblewrap not available"
+requires_runsc = pytest.mark.skipif(
+    shutil.which("runsc") is None, reason="gVisor (runsc) not available"
 )
 
 
 def make_executor(**limit_overrides):
     limits = SandboxLimits(timeout_seconds=3, output_bytes=2000, **limit_overrides)
-    return BubblewrapSandboxExecutor(limits=limits)
+    return GVisorSandboxExecutor(limits=limits, ignore_cgroups=True)
 
 
-@requires_bwrap
+@requires_runsc
 def test_sandbox_cannot_see_host_filesystem_or_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("HOST_SECRET_FOR_TEST", "must-not-leak")
     result = make_executor().execute_python(
@@ -47,7 +47,7 @@ def test_sandbox_cannot_see_host_filesystem_or_secrets(tmp_path, monkeypatch):
     assert "None" in result.stdout
 
 
-@requires_bwrap
+@requires_runsc
 def test_sandbox_has_no_network(tmp_path):
     result = make_executor().execute_python(
         "import socket\n"
@@ -65,7 +65,7 @@ def test_sandbox_has_no_network(tmp_path):
     assert "connected" not in result.stdout
 
 
-@requires_bwrap
+@requires_runsc
 def test_sandbox_timeout_kills_process(tmp_path):
     result = make_executor().execute_python("import time; time.sleep(30)", tmp_path)
     assert result.timed_out is True
@@ -73,14 +73,14 @@ def test_sandbox_timeout_kills_process(tmp_path):
     assert result.duration_ms < 10_000
 
 
-@requires_bwrap
+@requires_runsc
 def test_sandbox_output_is_truncated(tmp_path):
     result = make_executor().execute_python("print('x' * 100000)", tmp_path)
     assert result.output_truncated is True
     assert len(result.stdout.encode()) <= 2000
 
 
-@requires_bwrap
+@requires_runsc
 def test_sandbox_workspace_read_write(tmp_path):
     executor = make_executor()
     result = executor.execute_python(
@@ -90,14 +90,14 @@ def test_sandbox_workspace_read_write(tmp_path):
     assert (tmp_path / "artifact.txt").read_text() == "from sandbox"
 
 
-def test_sandbox_fails_closed_without_bubblewrap(tmp_path):
-    executor = BubblewrapSandboxExecutor(bwrap_path="bwrap-does-not-exist-xyz")
+def test_sandbox_fails_closed_without_gvisor(tmp_path):
+    executor = GVisorSandboxExecutor(runsc_path="runsc-does-not-exist-xyz")
     assert executor.available is False
     with pytest.raises(SandboxUnavailable):
         executor.execute_python("print('must not run bare')", tmp_path)
 
 
-@requires_bwrap
+@requires_runsc
 def test_code_tool_is_write_permission_and_not_in_readonly_allowlist():
     runtime = create_connector_runtime(Settings())
     definitions = {d.name: d for d in runtime.registry.list_tools()}
@@ -116,7 +116,7 @@ def test_code_tool_is_write_permission_and_not_in_readonly_allowlist():
     assert ToolPermission.WRITE in granted._allowed_permissions
 
 
-@requires_bwrap
+@requires_runsc
 def test_sandbox_artifacts_cleaned_with_task_workspace(tmp_path):
     repository = InMemoryTaskRepository()
     tasks = TaskService(repository)

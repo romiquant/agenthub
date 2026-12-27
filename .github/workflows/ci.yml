@@ -32,6 +32,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install gVisor (runsc) for sandbox tests
+        run: |
+          curl -fsSL -o /tmp/runsc https://storage.googleapis.com/gvisor/releases/release/20251215.0/x86_64/runsc
+          chmod +x /tmp/runsc
+          sudo mv /tmp/runsc /usr/local/bin/runsc
+          runsc --version
       - name: Install dependencies
         run: pip install -e ".[dev,agent-langgraph]"
       - name: Lint
