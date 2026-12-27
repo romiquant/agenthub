@@ -16,6 +16,8 @@ services:
       - ./migrations/005_tool_execution_ledger.sql:/docker-entrypoint-initdb.d/005_tool_execution_ledger.sql:ro
       - ./migrations/006_task_recovery.sql:/docker-entrypoint-initdb.d/006_task_recovery.sql:ro
       - ./migrations/007_knowledge_base.sql:/docker-entrypoint-initdb.d/007_knowledge_base.sql:ro
+      - ./migrations/008_channels.sql:/docker-entrypoint-initdb.d/008_channels.sql:ro
+      - ./migrations/009_users_bindings.sql:/docker-entrypoint-initdb.d/009_users_bindings.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
       interval: 5s
@@ -26,6 +28,11 @@ services:
     build: .
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      AUTH_AUTO_PROVISION_USERS: ${AUTH_AUTO_PROVISION_USERS:-false}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-agenthub-development}
       JWT_SECRET: ${JWT_SECRET:-change-me-in-development-only}
       JWT_ALGORITHM: HS256
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -67,6 +74,11 @@ services:
     command: ["python", "-m", "app.worker"]
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      AUTH_AUTO_PROVISION_USERS: ${AUTH_AUTO_PROVISION_USERS:-false}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-agenthub-development}
       JWT_SECRET: ${JWT_SECRET:-replace-with-a-long-random-secret}
       JWT_ALGORITHM: HS256
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
